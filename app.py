@@ -1,20 +1,31 @@
 import argparse
+import base64
+import json
 import os
 import queue
+import re
+import shutil
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import threading
 import tkinter as tk
 import webbrowser
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
+from urllib.parse import quote
 
 import doubao_cli
+import webui
 from chatgpt_web import ChatGPTWeb
 from cli_dispatch import DoubaoDispatch
-from relay import MAX_FILES, TERMINAL, WAITING, AttachmentOutsideRoots, Relay
+from relay import MAX_FILES, TERMINAL, WAITING, AttachmentOutsideRoots, Relay, file_sha256
+
+sys.path.insert(0, str(Path(__file__).with_name("_libs")))
 
 try:
     from PIL import Image, ImageTk
@@ -41,6 +52,7 @@ EVENTS = {
     "accept": "验收通过", "stop": "停止", "stopped": "停止", "skipped": "跳过本轮",
     "partial": "登记部分发送并停止", "extended": "延长时限",
     "cli_started": "投递豆包 CLI", "cli_problem": "豆包 CLI 待核对", "cli_takeover": "接管豆包结果",
+    "cli_enabled": "恢复豆包自动发送",
     "web_started": "投递 ChatGPT 网页", "web_problem": "ChatGPT 网页待核对",
     "web_fill_started": "填入 ChatGPT 网页", "web_filled": "已填入 ChatGPT 网页",
     "history_problem": "读取豆包最新回复失败",
@@ -60,7 +72,7 @@ def event_title(event):
             return "ChatGPT 网页确认发送"
         if channel == "cli":
             return "CLI 已确认发送"
-    return EVENTS[event["kind"]]
+    return EVENTS.get(event["kind"], event["kind"])
 
 
 def button(parent, label, action, **options):
@@ -252,14 +264,48 @@ class ConfirmSentDialog(simpledialog.Dialog):
         self.result = self.enable_auto.get()
 
 
+def export_attachments(folder, files, source):
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = folder / "manifest.json"
+    try:
+        previous = json.loads(manifest.read_text(encoding="utf-8")).get("files", [])
+    except (OSError, ValueError, AttributeError):
+        previous = []
+    saved = []
+    for item in files:
+        origin = source(item)
+        if not origin.is_file():
+            raise ValueError(f"缓存附件缺失：{item['name']}")
+        if file_sha256(origin) != item["sha256"]:
+            raise ValueError(f"缓存附件已变化：{item['name']}")
+        stem, suffix = Path(item["name"]).stem, Path(item["name"]).suffix
+        target = folder / item["name"]
+        index = 2
+        while target.exists() and file_sha256(target) != item["sha256"]:
+            target = folder / f"{stem}-{index}{suffix}"
+            index += 1
+        if not target.exists():
+            shutil.copy2(origin, target)
+        saved.append(target.name)
+    for stale in set(previous) - set(saved):
+        (folder / stale).unlink(missing_ok=True)
+    manifest.write_text(json.dumps({"files": saved}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return saved
+
+
 class App:
-    def __init__(self, root, relay):
+    def __init__(self, root, relay, web_host="0.0.0.0", web_port=8799):
         self.root, self.relay = root, relay
         self.dispatch = DoubaoDispatch(relay)
         self.web = ChatGPTWeb(relay)
         self.workflow = self.task = None
         self.files = []
         self.history_items = []
+        self.web_jobs = queue.Queue()
+        self.web_trust = False
+        self.server = None
+        self.web_urls = {}
+        self.web_host, self.web_port = web_host, web_port
         self.reading_history = set()
         root.title("AI 协同中转")
         root.geometry("1270x760")
@@ -320,6 +366,7 @@ class App:
         self.remove_file_button = button(file_actions, "移除选择", self.remove_file, side="left", padx=4)
         button(file_actions, "查看附件位置", self.open_file, side="left")
         self.paths_button = button(file_actions, "复制附件路径", self.copy_paths, side="left", padx=4)
+        self.gather_button = button(file_actions, "汇总附件到目录", self.gather_files, side="left", padx=4)
         self.save_button = button(file_actions, "保存草稿", self.save_draft, side="right")
         self.manual_copy_button = button(file_actions, "改用手动发送", lambda: self.copy(manual=True), side="right", padx=4)
 
@@ -354,9 +401,340 @@ class App:
         self.stop_button = button(right, "停止本地任务", lambda: self.control("stopped"), fill="x")
         self.notice = ttk.Label(right, wraplength=240, justify="left")
         self.notice.pack(fill="x", pady=(8, 0))
+        ttk.Separator(right).pack(fill="x", pady=8)
+        ttk.Label(right, text="网页端（手机/iPad 同屏操作）", style="Title.TLabel").pack(anchor="w")
+        self.web_label = ttk.Label(right, wraplength=240, justify="left", foreground="#0b6b3a")
+        self.web_label.pack(fill="x", pady=4)
+        self.web_button = button(right, "在浏览器打开网页端", self.open_web, fill="x")
+        self.web_copy_button = button(right, "复制网页端地址", self.copy_web_url, fill="x")
         self.load_workflows()
         self.refresh()
+        self.start_server()
         root.after(1000, self.tick)
+        root.after(150, self.pump_web)
+
+    def start_server(self):
+        if self.web_port is None:
+            self.web_label.config(text="网页端已关闭（--no-web）")
+            self.web_button.config(state="disabled")
+            self.web_copy_button.config(state="disabled")
+            return
+        try:
+            self.server = webui.RelayServer(self, self.relay.directory, self.web_host, self.web_port)
+        except OSError as error:
+            self.web_label.config(text=f"网页端没起来：{error}\n换端口用 --web-port 启动。")
+            self.web_button.config(state="disabled")
+            self.web_copy_button.config(state="disabled")
+            return
+        self.web_label.config(text=f"{self.server.url}\n同一局域网可直接打开，首次访问会记住密钥。")
+        self.web_urls = {"lan": self.server.url}
+        tail = webui.tailscale_ip()
+        if tail:
+            self.web_urls["tail"] = f"http://{tail}:{self.server.port}/?k={self.server.token}"
+        lines = [f"局域网 {self.web_urls['lan']}"]
+        lines.append(f"Tailscale {self.web_urls['tail']}" if tail else
+                     "Tailscale 没登录，登录并重启本工具后这里会显示外网地址")
+        self.web_label.config(text="\n".join(lines))
+
+    def web_state(self):
+        task = self.task or {}
+        state = task.get("state")
+        draft = task.get("draft") or {}
+        filling = state == "web_running" and draft.get("web_mode") == "fill"
+        files = [{
+            "name": item["name"], "sha256": item["sha256"], "size": item["size"],
+            "image": Path(item["name"]).suffix.lower() in IMAGE_SUFFIXES,
+            "url": f"/file/{item['sha256']}/{quote(item['name'])}",
+        } for item in self.files]
+        widgets = {
+            "copy": self.copy_button, "fill": self.fill_button, "sent": self.sent_button,
+            "unsent": self.unsent_button, "partial": self.partial_button, "pause": self.pause_button,
+            "resume": self.resume_button, "extend": self.extend_button, "manual": self.manual_button,
+            "skip": self.skip_button, "accept": self.accept_button, "stop": self.stop_button,
+            "save": self.save_button, "gather": self.gather_button,
+            "planner": self.new_planner, "executor": self.new_executor,
+            "capture": self.capture_button,
+        }
+        labels = {key: widget.cget("text") for key, widget in widgets.items()}
+        def clip(text, limit):
+            text = text or ""
+            return text if len(text) <= limit else text[:limit] + "\n…（已截断，完整内容在桌面端看）"
+
+        history = []
+        for event in self.history_items[:120]:
+            data = event["data"]
+            history.append({
+                "at": datetime.fromtimestamp(event["at"]).strftime("%m-%d %H:%M"),
+                "task": event["task"][:8], "round": data.get("round"),
+                "title": event_title(event), "detail": clip(self.history_text(event), 1500),
+            })
+            if len(history) >= 30:
+                break
+        latest = {}
+        for side, widget in self.latest.items():
+            latest[side] = clip(widget.get("1.0", "end-1c"), 4000)
+        config = task.get("config") if state and state not in TERMINAL else self.workflow
+        buttons = {key: str(widget.cget("state")) == "normal" for key, widget in widgets.items()}
+        buttons["send"] = bool(state == "draft" and draft.get("target") == "planner"
+                               and ((draft.get("text") or "").strip() or self.files))
+        buttons["sendcli"] = bool(state == "draft" and draft.get("target") == "executor"
+                                  and draft.get("kind") == "work" and (config or {}).get("cli"))
+        labels["send"] = "填入并自动发送"
+        labels["sendcli"] = "发送到豆包"
+        return {
+            "ok": True,
+            "workflows": [{"id": item["id"], "name": item["name"]} for item in self.workflows],
+            "workflow": ({"id": self.workflow["id"], "name": self.workflow["name"],
+                          "mode": self.workflow.get("mode"), "chatgpt": self.workflow.get("chatgpt"),
+                          "doubao": self.workflow.get("doubao")} if self.workflow else None),
+            "task": ({"id": task["id"], "round": task.get("round"), "state": state} if task else None),
+            "state": state, "state_text": "填充 ChatGPT 网页" if filling else STATES.get(state, "暂无任务"),
+            "binding": self.binding.cget("text"), "status": self.status.cget("text"),
+            "notice": self.notice.cget("text"),
+            "config": ({"chatgpt": config.get("chatgpt"), "doubao": config.get("doubao")} if config else None),
+            "draft": {"target": draft.get("target"), "kind": draft.get("kind"),
+                      "text": self.outgoing.get("1.0", "end-1c"), "files": files,
+                      "approval": bool(draft.get("approval"))},
+            "incoming": {"text": self.incoming.get("1.0", "end-1c"),
+                         "enabled": str(self.incoming.cget("state")) == "normal"},
+            "buttons": buttons,
+            "labels": labels, "history": history, "latest": latest,
+        }
+
+    def web_file(self, sha, name):
+        if not re.fullmatch(r"[0-9a-f]{64}", sha or ""):
+            raise ValueError("附件哈希不合法")
+        if not name or name != Path(name).name:
+            raise ValueError("附件名不合法")
+        return self.relay.file_path({"sha256": sha, "name": name})
+
+    def open_web(self):
+        if self.server:
+            webbrowser.open(self.server.local_url)
+
+    def copy_web_url(self):
+        if not self.server:
+            raise ValueError("网页端没有启动")
+        self.root.clipboard_clear()
+        self.root.clipboard_append((self.web_urls or {}).get("tail") or self.server.url)
+
+    def pump_web(self):
+        while True:
+            try:
+                job = self.web_jobs.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                with self.trusted():
+                    result = self.execute(job["cmd"], job["payload"])
+                job["result"] = {"ok": True, "data": result, "state": self.web_state()}
+            except Exception as error:
+                job["result"] = {"ok": False, "error": str(error) or error.__class__.__name__,
+                                 "state": self.web_state()}
+            finally:
+                job["event"].set()
+        self.root.after(150, self.pump_web)
+
+    def command(self, cmd, payload):
+        job = {"cmd": cmd, "payload": payload or {}, "event": threading.Event(), "result": None}
+        self.web_jobs.put(job)
+        if not job["event"].wait(45):
+            raise TimeoutError("桌面端 45 秒没有响应，可能被弹窗挡住或正在忙。")
+        return job["result"]
+
+    @contextmanager
+    def trusted(self):
+        previous = self.web_trust
+        self.web_trust = True
+        try:
+            yield
+        finally:
+            self.web_trust = previous
+
+    def ask(self, title, message):
+        if self.web_trust:
+            return True
+        return messagebox.askyesno(title, message, parent=self.root)
+
+    def execute(self, cmd, payload):
+        if cmd == "state":
+            return None
+        self.sync_task()
+        if cmd == "select":
+            return self.web_select(payload.get("id"))
+        if cmd == "draft":
+            return self.web_draft(payload.get("text", ""))
+        if cmd == "upload":
+            return self.web_upload(payload)
+        if cmd == "remove":
+            return self.web_remove(payload.get("sha256"))
+        if cmd == "capture":
+            return self.web_capture(payload.get("text", ""))
+        if cmd == "copy":
+            self.copy()
+            return None
+        if cmd == "fill":
+            self.fill_chatgpt()
+            return None
+        if cmd == "send":
+            self.web_send()
+            return None
+        if cmd == "sendcli":
+            self.web_send_cli()
+            return None
+        if cmd == "enablecli":
+            self.web_enable_cli()
+            return None
+        if cmd == "resolve":
+            self.resolve(bool(payload.get("sent")), enable_auto=bool(payload.get("enable_auto", False)))
+            return None
+        if cmd == "control":
+            self.control(str(payload.get("action")))
+            return None
+        if cmd == "partial":
+            self.record_partial()
+            return None
+        if cmd == "extend":
+            self.extend(int(payload.get("minutes") or 0) or None)
+            return None
+        if cmd == "start":
+            self.start(str(payload.get("source")), goal=payload.get("goal"))
+            return None
+        if cmd == "save":
+            self.save_draft()
+            return None
+        if cmd == "gather":
+            self.gather_files()
+            return None
+        if cmd == "export":
+            return self.web_export()
+        raise ValueError(f"网页端不认识这个操作：{cmd}")
+
+    def web_select(self, identifier):
+        self.workflows = self.relay.workflows()
+        match = next((item for item in self.workflows if item["id"] == identifier), None)
+        if not match:
+            raise ValueError("没有这个工作流")
+        self.workflow = match
+        self.workflow_list.selection_clear(0, "end")
+        for index, item in enumerate(self.workflows):
+            if item["id"] == identifier:
+                self.workflow_list.selection_set(index)
+        self.refresh()
+        return None
+
+    def web_draft(self, text):
+        task = self.task or {}
+        if not task or task.get("state") != "draft":
+            raise ValueError("只有「草稿待确认」时才能改正文")
+        self.set_text(self.outgoing, text, True)
+        self.files = list((task.get("draft") or {}).get("files") or [])
+        self.save_draft()
+        return None
+
+    def web_send(self):
+        task = self.actual_task()
+        if task["state"] != "draft":
+            raise ValueError("只有「草稿待确认」时才能直接发送")
+        draft = task["draft"]
+        if draft["target"] != "planner":
+            raise ValueError("当前草稿不是发给 ChatGPT 的")
+        if not (draft.get("text") or "").strip() and not draft.get("files"):
+            raise ValueError("草稿是空的")
+        self.web.send(self.save_draft(refresh=False), force=True)
+        self.refresh()
+
+    def web_send_cli(self):
+        task = self.actual_task()
+        if task["state"] != "draft":
+            raise ValueError("只有「草稿待确认」时才能发送")
+        draft = task["draft"]
+        if draft["target"] != "executor":
+            raise ValueError("当前草稿不是发给豆包的")
+        if draft["kind"] != "work":
+            raise ValueError("这条草稿不是执行任务，不能交给豆包 CLI")
+        cli = task["config"].get("cli")
+        if not cli:
+            raise ValueError("此工作流没有配置豆包 CLI，不能从网页直接发送")
+        if task.get("cli_disabled"):
+            self.task = self.relay.enable_cli(task)
+        self.dispatch.dispatch(self.save_draft(refresh=False))
+        self.refresh()
+
+    def web_enable_cli(self):
+        task = self.actual_task()
+        self.relay.enable_cli(task)
+        self.refresh()
+
+    def web_export(self):
+        if not self.workflow:
+            raise ValueError("先选一个工作流")
+        handle, name = tempfile.mkstemp(suffix=".zip")
+        os.close(handle)
+        path = Path(name)
+        try:
+            self.relay.export_workflow(self.workflow, path)
+            data = path.read_bytes()
+        finally:
+            path.unlink(missing_ok=True)
+        return {"name": f"{self.workflow['name']}-执行记录.zip",
+                "data": base64.b64encode(data).decode("ascii")}
+
+    def web_upload(self, payload):
+        task = self.actual_task()
+        if task.get("state") != "draft":
+            raise ValueError("只有草稿阶段才能加附件")
+        name = Path(str(payload.get("name") or "upload.bin")).name
+        try:
+            data = base64.b64decode(str(payload.get("data") or ""), validate=True)
+        except (ValueError, TypeError):
+            raise ValueError("上传内容不是有效的 base64")
+        if not data:
+            raise ValueError("上传内容为空")
+        if len(data) > 50 * 1024 * 1024:
+            raise ValueError("单个附件不能超过 50 MiB")
+        if len(self.files) >= MAX_FILES:
+            raise ValueError(f"一条消息最多 {MAX_FILES} 个附件")
+        handle, tmp_path = tempfile.mkstemp(suffix=Path(name).suffix)
+        os.close(handle)
+        temp = Path(tmp_path)
+        try:
+            temp.write_bytes(data)
+            roots = list(task["config"].get("roots") or [])
+            if cli := task["config"].get("cli"):
+                roots.append(cli["project"])
+            item = self.relay.cache_file(temp, roots, approved_path=temp)
+        finally:
+            temp.unlink(missing_ok=True)
+        if not item:
+            raise ValueError("附件没有缓存成功")
+        known = {entry["sha256"] for entry in self.files}
+        if item["sha256"] in known:
+            return None
+        self.files.append(item)
+        self.save_draft()
+        return None
+
+    def web_remove(self, sha):
+        task = self.task or {}
+        if task.get("state") != "draft":
+            raise ValueError("只有草稿阶段才能移除附件")
+        self.files = [item for item in self.files if item["sha256"] != sha]
+        self.save_draft()
+        return None
+
+    def web_capture(self, text):
+        task = self.actual_task()
+        side = WAITING.get(task["state"])
+        if not side:
+            raise ValueError("现在不是导入回复的阶段")
+        if not text.strip():
+            raise ValueError("回复正文是空的")
+        self.set_text(self.incoming, text, True)
+        self.relay.capture(task, text, side)
+        self.set_text(self.incoming, "", True)
+        self.refresh()
+        return None
 
     def error(self, error_type, error, traceback):
         messagebox.showerror("操作未完成", str(error), parent=self.root)
@@ -453,7 +831,7 @@ class App:
             reason = ("正在读取 ChatGPT 最新回复和图片…" if state == "planning"
                       else "正在读取 ChatGPT 审阅回复和图片…" if state == "reviewing"
                       else "正在读取已绑定豆包会话的最新回复和图片…")
-        state_text = "填充 ChatGPT 网页" if filling else STATES[state]
+        state_text = "填充 ChatGPT 网页" if filling else STATES.get(state, "暂无任务")
         self.status.config(text=(f"{state_text} · 第 {task['round']} 轮\n任务 {task['id']}\n{reason}".rstrip()
                                  if task else "暂无任务"))
         incoming = WAITING.get(state) if not reading else None
@@ -480,6 +858,7 @@ class App:
             self.manual_copy_button: state == "draft" and (auto_web or auto_cli),
             self.save_button: state == "draft", self.add_files_button: state == "draft",
             self.remove_file_button: state == "draft",
+            self.gather_button: bool(self.files),
             self.sent_button: state == "pending" or can_switch, self.unsent_button: state == "pending",
             self.partial_button: state == "pending",
             self.pause_button: bool(state and state not in TERMINAL | {"pending", "paused", "cli_running", "cli_unknown", "web_running"}),
@@ -541,7 +920,17 @@ class App:
                            if event["data"].get("source") == side and "raw" in event["data"]), None)
             self.set_text(widget, self.history_text(latest) if latest else "", False)
 
+    def sync_task(self):
+        if not self.workflow:
+            return
+        tasks = self.relay.get_tasks(self.workflow["id"])
+        latest = self.relay.expire(tasks[0]) if tasks else None
+        if latest and (not self.task or latest["id"] != self.task["id"]
+                       or latest["revision"] != self.task["revision"]):
+            self.task = latest
+
     def actual_task(self):
+        self.sync_task()
         current = self.task
         if not current:
             raise ValueError("请先开始任务")
@@ -551,17 +940,16 @@ class App:
             raise ValueError(checked["reason"])
         return current
 
-    def start(self, source):
+    def start(self, source, goal=None):
         task = self.task or {}
         reread = bool(source == "planner" and task.get("state") == "reviewing")
-        goal = ""
-        if source == "planner" and not reread and self.workflow["mode"] == "guided":
+        if source == "planner" and not reread and self.workflow["mode"] == "guided" and goal is None:
             goal = simpledialog.askstring("初始目标", "输入 ChatGPT 需要规划和验收的目标", parent=self.root)
             if not goal:
                 return
         retry = ((source == "executor" and task.get("history_import") and task["state"] == "executing")
                  or (source == "planner" and task.get("chatgpt_import") and task["state"] == "planning"))
-        task = self.actual_task() if retry or reread else self.relay.start(self.workflow, goal, source)
+        task = self.actual_task() if retry or reread else self.relay.start(self.workflow, goal or "", source)
         if source == "executor" and task.get("history_import"):
             self.read_history(task)
         elif source == "planner" and (reread or (task.get("chatgpt_import") and task["state"] == "planning")):
@@ -654,7 +1042,14 @@ class App:
             self.refresh()
 
     def save_draft(self, refresh=True):
-        task = self.relay.save_draft(self.actual_task(), self.outgoing.get("1.0", "end-1c"), self.files)
+        for attempt in (0, 1):
+            try:
+                task = self.relay.save_draft(self.actual_task(), self.outgoing.get("1.0", "end-1c"), self.files)
+                break
+            except ValueError as error:
+                if attempt or "记录已变化" not in str(error):
+                    raise
+                self.sync_task()
         if refresh:
             self.refresh()
         return task
@@ -665,18 +1060,19 @@ class App:
         cli = task["config"].get("cli")
         if not manual and cli and prepared["kind"] == "work" and not task.get("cli_disabled"):
             return self.send_cli(task, cli)
+        if not manual and prepared["target"] == "executor" and cli and task.get("cli_disabled"):
+            raise ValueError("豆包 CLI 已停用，请用网页端「发送到豆包」自动恢复，或点「改用手动发送」走复制粘贴。")
         if not manual and prepared["target"] == "planner" and task["config"].get("chatgpt_auto", True):
-            if messagebox.askyesno(
+            if self.ask(
                 "确认发送至 ChatGPT",
                 f"{task['config']['chatgpt']}\n将自动发送当前草稿和 {len(self.files)} 件已选附件。",
-                parent=self.root,
             ):
                 self.web.send(self.save_draft(refresh=False))
                 self.refresh()
             return
         target = self.identify(task, prepared["target"])
         risk = "\n本轮标记了人工授权。请确认有权执行草稿中列出的操作。" if prepared["approval"] else ""
-        if not messagebox.askyesno(
+        if not self.ask(
             "核对中转草稿", f"目标为 {NAMES[prepared['target']]}\n{target}\n"
             f"请检查正文和 {len(self.files)} 个已选附件。确认后复制正文。{risk}",
         ):
@@ -692,15 +1088,16 @@ class App:
         task = self.actual_task()
         draft = task["draft"]
         if draft["target"] != "planner":
+            if self.web_trust:
+                raise ValueError("只有目标为 ChatGPT 的草稿才能填入网页")
             messagebox.showinfo("填入 ChatGPT", "只有目标为 ChatGPT 的草稿才能填入网页。", parent=self.root)
             return
         extra = ("\n当前任务处于「发送结果待核对」，填入不会清除该状态；"
                  "如果上一轮可能已经发过，请自己确认不要重复提交。" if task["state"] == "pending" else "")
-        if not messagebox.askyesno(
+        if not self.ask(
             "填入 ChatGPT（不发送）",
             f"{task['config']['chatgpt']}\n将在专用 Chrome 中填入当前正文和 {len(self.files)} 个附件，"
             f"不会自动点发送。请在网页核对后自行发送，再回到这里点「确认已发送」。{extra}",
-            parent=self.root,
         ):
             return
         try:
@@ -708,6 +1105,8 @@ class App:
                 task = self.save_draft(refresh=False)
             self.web.fill(task)
         except ValueError as error:
+            if self.web_trust:
+                raise
             messagebox.showwarning("填入 ChatGPT", str(error), parent=self.root)
         self.refresh()
 
@@ -715,30 +1114,29 @@ class App:
         identity = cli["session"] or "新建会话，首次成功后绑定"
         risk = "\n此任务标记为需要授权，请核对具体操作。" if task["draft"]["approval"] else ""
         followup = "\n豆包完成后将自动把审阅草稿及交付附件发送到 ChatGPT。" if task["config"].get("chatgpt_after_cli") else ""
-        if not messagebox.askyesno(
+        if not self.ask(
             "确认发送至豆包 CLI",
             f"会话 · {task['config']['doubao']}\n{identity}\n项目目录 · {cli['project']}\n"
-            f"将发送当前草稿和 {len(self.files)} 件已选文件。{risk}{followup}", parent=self.root,
+            f"将发送当前草稿和 {len(self.files)} 件已选文件。{risk}{followup}",
         ):
             return
         self.dispatch.dispatch(self.save_draft(refresh=False))
         self.refresh()
 
-    def resolve(self, sent):
+    def resolve(self, sent, enable_auto=None):
         task = self.actual_task()
         draft = task["draft"]
         target = self.identify(task, draft["target"])
-        enable_auto = False
-        if sent and self.relay.can_enable_auto(task):
+        if sent and self.relay.can_enable_auto(task) and enable_auto is None:
             choice = ConfirmSentDialog(self.root, target, task["config"].get("cli")).result
             if choice is None:
                 return
             enable_auto = choice
         else:
             question = "正文及全部附件都已在该会话发送？" if sent else "已检查该会话，确认正文和附件都未发送？"
-            if not messagebox.askyesno("核对发送结果", f"{question}\n{target}", parent=self.root):
+            if not self.ask("核对发送结果", f"{question}\n{target}"):
                 return
-        self.relay.resolve(task, sent, enable_auto=enable_auto)
+        self.relay.resolve(task, sent, enable_auto=bool(enable_auto))
         if enable_auto:
             self.reload_current_workflow()
         self.refresh()
@@ -755,10 +1153,9 @@ class App:
     def control(self, action):
         if self.task and self.task["state"] == "web_running" and action == "stopped":
             filling = (self.task.get("draft") or {}).get("web_mode") == "fill"
-            if messagebox.askyesno("中止或核对网页投递",
-                                   "确认关闭填充窗口并核对目标会话中的正文和附件？" if filling else
-                                   "确认结束本地投递并核对目标会话中的正文和附件？",
-                                   parent=self.root):
+            if self.ask("中止或核对网页投递",
+                        "确认关闭填充窗口并核对目标会话中的正文和附件？" if filling else
+                        "确认结束本地投递并核对目标会话中的正文和附件？"):
                 self.web.cancel(self.actual_task(), "填充已中止，请核对 ChatGPT 网页里是否已有草稿" if filling else
                                 "网页投递已中止或未恢复，请在 ChatGPT 核对是否送达")
                 self.refresh()
@@ -767,14 +1164,12 @@ class App:
             if action == "resume":
                 if self.task["id"] in self.dispatch.processes:
                     raise ValueError("请先停止正在运行的豆包 CLI")
-                if messagebox.askyesno("接管豆包结果", "确认已在豆包核对该任务，不确定的发送记录将保留。继续？",
-                                       parent=self.root):
+                if self.ask("接管豆包结果", "确认已在豆包核对该任务，不确定的发送记录将保留。继续？"):
                     self.dispatch.takeover(self.actual_task())
                     self.refresh()
                 return
             if action == "stopped" and self.task["id"] in self.dispatch.processes:
-                if messagebox.askyesno("停止豆包 CLI", "中止当前本地 CLI 进程？如有远端执行，请到豆包核对。",
-                                       parent=self.root):
+                if self.ask("停止豆包 CLI", "中止当前本地 CLI 进程？如有远端执行，请到豆包核对。"):
                     self.dispatch.cancel(self.actual_task(), "用户已停止豆包 CLI")
                     self.refresh()
                 return
@@ -784,20 +1179,21 @@ class App:
             "stopped": "停止本地任务？远端任务请在对应应用中处理。",
             "skip": "确认跳过本轮执行结果并准备审阅说明？",
         }
-        if action in labels and not messagebox.askyesno("确认任务操作", labels[action]):
+        if action in labels and not self.ask("确认任务操作", labels[action]):
             return
         task = self.task if action in {"accepted", "stopped"} else self.actual_task()
         self.relay.control(task, action)
         self.refresh()
 
     def record_partial(self):
-        if messagebox.askyesno("核对发送结果", "确认只有部分正文或附件送达，登记并停止此本地任务？"):
+        if self.ask("核对发送结果", "确认只有部分正文或附件送达，登记并停止此本地任务？"):
             self.relay.record_partial(self.actual_task())
             self.refresh()
 
-    def extend(self):
-        minutes = simpledialog.askinteger("延长时限", "从现在起至少保留多少分钟？", minvalue=1,
-                                          maxvalue=10080, parent=self.root)
+    def extend(self, minutes=None):
+        if minutes is None:
+            minutes = simpledialog.askinteger("延长时限", "从现在起至少保留多少分钟？", minvalue=1,
+                                              maxvalue=10080, parent=self.root)
         if minutes is not None:
             self.relay.extend(self.actual_task(), minutes)
             self.refresh()
@@ -843,6 +1239,7 @@ class App:
         for item in self.files:
             self.attachments.insert("end", f"{item['name']} · {item['size']:,} 字节 · {item['sha256'][:12]}")
         self.paths_button.config(state="normal" if self.files else "disabled")
+        self.gather_button.config(state="normal" if self.files else "disabled")
         try:
             self.render_previews()
         except Exception:
@@ -918,6 +1315,23 @@ class App:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
 
+    def gift_folder(self):
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '-', (self.workflow or {}).get("name") or "草稿").strip(" .-")
+        seq = (self.task or {}).get("seq") or 0
+        return self.relay.directory / "handout" / f"{name or '草稿'}-r{seq}"
+
+    def gather_files(self):
+        if not self.files:
+            messagebox.showwarning("汇总附件", "当前草稿还没有附件。", parent=self.root)
+            return
+        try:
+            saved = export_attachments(self.gift_folder(), self.files, self.relay.file_path)
+        except (OSError, ValueError) as error:
+            messagebox.showwarning("汇总附件", str(error), parent=self.root)
+            return
+        self.open_path(str(self.gift_folder()))
+        self.notice.configure(text=f"已汇总 {len(saved)} 个附件到 {self.gift_folder()}，可直接整批拖进 ChatGPT。")
+
     def show_history(self, event):
         indexes = self.history.curselection()
         if indexes:
@@ -976,6 +1390,8 @@ class App:
             if self.web.task_id is None:
                 self.web.shutdown()
         self.web.close_setup()
+        if self.server:
+            self.server.close()
         self.root.destroy()
 
 
@@ -983,11 +1399,17 @@ def main():
     parser = argparse.ArgumentParser(description="AI 协同中转")
     default_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AIRelay"
     parser.add_argument("--data-dir", type=Path, default=default_dir)
+    parser.add_argument("--web-port", type=int, default=8799, help="网页端端口，0 表示随机")
+    parser.add_argument("--web-host", default="0.0.0.0", help="网页端监听地址，只给自己用可填 127.0.0.1")
+    parser.add_argument("--no-web", action="store_true", help="不启动网页端")
     options = parser.parse_args()
     root = tk.Tk()
     relay = Relay(options.data_dir)
     try:
-        App(root, relay)
+        if options.no_web:
+            App(root, relay, web_port=None)
+        else:
+            App(root, relay, options.web_host, options.web_port)
         root.mainloop()
     finally:
         relay.db.close()

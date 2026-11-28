@@ -281,13 +281,13 @@ class Relay:
         prepared = dict(task["draft"], text=outgoing, files=files)
         return self._change(task, "draft_saved", {}, draft=prepared)
 
-    def copy_ready(self, task, *, cli=False, web=False):
+    def copy_ready(self, task, *, cli=False, web=False, force=False):
         if task["state"] != "draft":
             raise ValueError("暂无可复制的草稿")
         save = task["draft"]
         if cli and (save["kind"] != "work" or not task["config"].get("cli") or task.get("cli_disabled")):
             raise ValueError("此草稿无法交给豆包 CLI")
-        if web and (save["target"] != "planner" or not task["config"].get("chatgpt_auto", True)):
+        if web and (save["target"] != "planner" or not (force or task["config"].get("chatgpt_auto", True))):
             raise ValueError("此草稿无法交给 ChatGPT 自动发送")
         for item in save["files"]:
             self.check_file(item)
@@ -426,6 +426,13 @@ class Relay:
             raise ValueError("此任务无需接管")
         return self._change(task, "cli_takeover", {"message_id": task["draft"]["id"]}, draft=None,
                             state="executing", reason="", cli_disabled=True)
+
+    def enable_cli(self, task):
+        if task["state"] != "draft" or task["draft"]["target"] != "executor":
+            raise ValueError("只有发给豆包的待确认草稿才能恢复自动发送")
+        if not task["config"].get("cli"):
+            raise ValueError("此工作流没有配置豆包 CLI")
+        return self._change(task, "cli_enabled", {}, cli_disabled=False)
 
     def cli_files(self, output):
         root = Path(output)

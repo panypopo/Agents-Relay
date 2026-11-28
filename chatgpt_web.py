@@ -152,13 +152,13 @@ class ChatGPTWeb:
         finally:
             self.release()
 
-    def send(self, task):
-        return self.web_task(task, compose=False)
+    def send(self, task, force=False):
+        return self.web_task(task, compose=False, force=force)
 
     def fill(self, task):
         return self.web_task(task, compose=True)
 
-    def web_task(self, task, compose):
+    def web_task(self, task, compose, force=False):
         self.poll_setup()
         argv = self.command()
         url = task["config"]["chatgpt"]
@@ -173,7 +173,7 @@ class ChatGPTWeb:
         self.lock = self.acquire()
         queued = None
         try:
-            queued = self.relay.fill_ready(task) if compose else self.relay.copy_ready(task, web=True)
+            queued = self.relay.fill_ready(task) if compose else self.relay.copy_ready(task, web=True, force=force)
             if queued["state"] != "web_running":
                 self.release()
                 return queued

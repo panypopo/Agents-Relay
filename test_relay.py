@@ -470,6 +470,16 @@ class RelayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.relay.fill_ready(sent)
 
+    def test_forced_web_send_ignores_auto_setting(self):
+        self.relay.save_workflow(None, "手动", self.link, "独立测试", [str(self.authorized)],
+                                 "guided", 3, 20, 40, chatgpt_auto=False)
+        config = next(item for item in self.relay.workflows() if item["name"] == "手动")
+        task = self.relay.start(config, "手动发送")
+        with self.assertRaises(ValueError):
+            self.relay.copy_ready(task, web=True)
+        forced = self.relay.copy_ready(task, web=True, force=True)
+        self.assertEqual(forced["state"], "web_running")
+
     def test_web_receipt_resolves_after_reopen_and_retry_has_new_id(self):
         task = self.relay.start(self.config, "网页自动发送")
         queued = self.relay.copy_ready(task, web=True)
@@ -522,6 +532,66 @@ class RelayTests(unittest.TestCase):
         original_process.terminate.assert_not_called()
         with self.assertRaisesRegex(ValueError, "正在使用"):
             browser.acquire()
+
+
+class HandoutTests(unittest.TestCase):
+    def test_exports_attachments_to_one_folder_and_drops_stale_copies(self):
+        from app import export_attachments
+        with tempfile.TemporaryDirectory() as folder:
+            root, folder = Path(folder), Path(folder) / "handout"
+            sources = root / "store"
+            sources.mkdir()
+            body = b"grid"
+            digest = hashlib.sha256(body).hexdigest()
+            (sources / digest).mkdir()
+            (sources / digest / "grid.png").write_bytes(body)
+            files = [{"name": "grid.png", "sha256": digest, "size": len(body)}]
+            self.assertEqual(export_attachments(folder, files, lambda item: sources / item["sha256"] / item["name"]),
+                             ["grid.png"])
+            self.assertEqual((folder / "grid.png").read_bytes(), body)
+            (folder / "old.png").write_bytes(b"stale")
+            (folder / "manifest.json").write_text(json.dumps({"files": ["grid.png", "old.png"]}), encoding="utf-8")
+            self.assertEqual(export_attachments(folder, files, lambda item: sources / item["sha256"] / item["name"]),
+                             ["grid.png"])
+            self.assertFalse((folder / "old.png").exists())
+            self.assertEqual(json.loads((folder / "manifest.json").read_text(encoding="utf-8"))["files"], ["grid.png"])
+
+
+class WebSceneTests(unittest.TestCase):
+    def test_web_layer_requires_key_and_mirrors_commands(self):
+        import urllib.error
+        import urllib.request
+        from webui import RelayServer
+
+        class Stub:
+            seen = []
+
+            def command(self, cmd, payload):
+                Stub.seen.append((cmd, payload))
+                return {"ok": True, "data": None, "state": {"state_text": "草稿待确认", "echo": cmd}}
+
+            def web_file(self, sha, name):
+                return Path("/definitely/missing")
+
+        with tempfile.TemporaryDirectory() as folder:
+            server = RelayServer(Stub(), folder, "127.0.0.1", 0)
+            self.addCleanup(server.close)
+            base = f"http://127.0.0.1:{server.port}"
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                urllib.request.urlopen(base + "/state")
+            self.assertEqual(denied.exception.code, 403)
+            page = urllib.request.urlopen(base + "/?k=" + server.token).read().decode("utf-8")
+            self.assertIn("AI 协同中转", page)
+            state = json.loads(urllib.request.urlopen(base + "/state?k=" + server.token).read())
+            self.assertEqual(state["state"]["state_text"], "草稿待确认")
+            request = urllib.request.Request(
+                base + "/act?k=" + server.token,
+                data=json.dumps({"cmd": "select", "payload": {"id": "abc"}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            answer = json.loads(urllib.request.urlopen(request).read())
+            self.assertTrue(answer["ok"])
+            self.assertEqual(Stub.seen[-1], ("select", {"id": "abc"}))
 
 
 if __name__ == "__main__":

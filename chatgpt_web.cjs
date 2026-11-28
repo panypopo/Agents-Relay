@@ -96,20 +96,36 @@ async function controls(page, selectors) {
 }
 
 async function upload(page, form, files, targetMatches) {
-  const inputs = form.locator('input[type=file]:not([webkitdirectory]):not([disabled])');
+  const collect = async scope => {
+    const inputs = scope.locator('input[type=file]:not([webkitdirectory]):not([disabled])');
+    const result = [];
+    for (let index = 0; index < await inputs.count(); index += 1) {
+      const input = inputs.nth(index);
+      result.push({
+        input,
+        accept: ((await input.getAttribute('accept')) || '').trim().toLowerCase(),
+        multiple: (await input.getAttribute('multiple')) !== null,
+      });
+    }
+    return result;
+  };
   const imagesOnly = files.every(file => IMAGE_SUFFIXES.has(path.extname(file).toLowerCase()));
-  const candidates = [];
-  for (let index = 0; index < await inputs.count(); index += 1) {
-    const input = inputs.nth(index);
-    candidates.push({
-      input,
-      accept: ((await input.getAttribute('accept')) || '').trim().toLowerCase(),
-      multiple: (await input.getAttribute('multiple')) !== null,
-    });
+  let candidates = await collect(form);
+  if (!candidates.length) candidates = await collect(page);
+  if (!candidates.length) {
+    const plus = form.getByRole('button', { name: /添加文件|附加文件|添加照片|Add files/i }).first();
+    await plus.click({ timeout: 7000 }).catch(() => {});
+    await page.waitForTimeout(600);
+    candidates = await collect(page);
   }
   const generic = candidates.filter(item => !item.accept || item.accept === '*/*');
   const direct = generic.find(item => item.multiple) || generic[0] ||
     candidates.find(item => item.multiple && imagesOnly && item.accept.includes('image'));
+  if (process.env.RELAY_UPLOAD_DEBUG) {
+    fs.appendFileSync(process.env.RELAY_UPLOAD_DEBUG,
+      JSON.stringify({ files: files.length, candidates: candidates.map(item => item.accept + (item.multiple ? '|multi' : '')),
+        direct: Boolean(direct) }) + '\n');
+  }
   if (direct && (files.length === 1 || direct.multiple)) {
     if (!targetMatches()) throw new HandoffError('会话在上传前发生变化，请核对后再操作。');
     await direct.input.setInputFiles(files);
@@ -131,11 +147,7 @@ async function upload(page, form, files, targetMatches) {
   await chooser.setFiles(files);
 }
 
-async function clearComposer(page, form, editor, selectors) {
-  await editor.click({ timeout: 8000 }).catch(() => {});
-  await page.keyboard.press('Control+A').catch(() => {});
-  await page.keyboard.press('Delete').catch(() => {});
-  await page.waitForTimeout(400);
+async function removeAttachments(page, form, selectors) {
   for (let pass = 0; pass < 4; pass += 1) {
     const clicked = await form.evaluate((node, remove) => {
       const buttons = [...node.querySelectorAll(remove)];
@@ -152,6 +164,67 @@ async function clearComposer(page, form, editor, selectors) {
     return !element.querySelectorAll(remove).length && !element.querySelector('[role=progressbar]');
   }, { composer: COMPOSER, remove: selectors.remove }, { timeout: 30000 }).catch(() => {});
   await page.waitForTimeout(500);
+}
+
+function composerState({ selectors, composer, expected, count, filenames }) {
+  const candidates = [...document.querySelectorAll(selectors.editor)].filter(node => node.getClientRects().length &&
+    getComputedStyle(node).visibility !== 'hidden');
+  const element = candidates.length === 1 ? candidates[0] : null;
+  const form = element?.closest(composer);
+  if (!form || [...form.querySelectorAll(selectors.stop)].some(button => button.getClientRects().length &&
+    getComputedStyle(button).visibility !== 'hidden')) return false;
+  const normalize = text => text.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').trimEnd();
+  function inline(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
+    if (node.nodeName === 'BR') return '\n';
+    return [...node.childNodes].map(inline).join('');
+  }
+  const paragraphs = [];
+  let plain = '';
+  for (const node of element.childNodes) {
+    if (node.nodeName === 'P' || node.nodeName === 'DIV') {
+      if (plain) paragraphs.push(plain);
+      plain = '';
+      paragraphs.push(node.childNodes.length === 1 && node.firstChild.nodeName === 'BR' ? '' : inline(node));
+    } else {
+      plain += inline(node);
+    }
+  }
+  if (plain || !paragraphs.length) paragraphs.push(plain);
+  const current = normalize(element instanceof HTMLTextAreaElement ? element.value : paragraphs.join('\n'));
+  const senders = [...form.querySelectorAll(selectors.send)].filter(button => button.getClientRects().length);
+  if (current !== normalize(expected) || senders.length !== 1 || senders[0].disabled ||
+      senders[0].getAttribute('aria-disabled') === 'true' ||
+      form.querySelector('[role="progressbar"], [aria-busy="true"]')) return false;
+  const visibleWarnings = [...document.querySelectorAll('[role="alert"]')].filter(item => item.getClientRects().length);
+  if (visibleWarnings.some(item => /upload failed|upload limit|unsupported file|上传失败|上传限额|不支持的文件/i.test(item.innerText))) return false;
+  const removers = form.querySelectorAll(selectors.remove).length;
+  if (removers !== count) return false;
+  if (!count) return true;
+  const labels = [...form.querySelectorAll('[title], img[alt], [aria-label]')]
+    .filter(item => !element.contains(item))
+    .flatMap(item => [item.getAttribute('title'), item.getAttribute('alt'), item.getAttribute('aria-label')]);
+  const captions = [];
+  const walker = document.createTreeWalker(form, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (!element.contains(node) && node.parentElement?.getClientRects().length) {
+      captions.push(node.nodeValue.trim());
+    }
+  }
+  const flat = value => value.replace(/\s*[(（]\d+[)）]/g, '').replace(/\u00a0/g, ' ').trim();
+  return filenames.every(name => [...labels, ...captions]
+    .some(value => typeof value === 'string' && value && flat(value).includes(flat(name))));
+}
+
+async function composerReady(page, selectors, expected, filenames, timeout) {
+  try {
+    await page.waitForFunction(composerState,
+      { selectors, composer: COMPOSER, expected, count: filenames.length, filenames }, { timeout });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function submit(page, targetMatches, text, files, onMutation, selectors = {
@@ -184,21 +257,29 @@ async function submit(page, targetMatches, text, files, onMutation, selectors = 
     }, { composer: COMPOSER }, { timeout: 60000 }).catch(() => {});
     before = await controls(page, selectors);
   }
+  const expected = text.replace(/\r\n?/g, '\n').trimEnd();
+  const filenames = files.map(file => path.basename(file));
   if (before.text.trim() || before.files) {
     const sameDraft = !before.text.trim() || normalizeText(before.text) === normalizeText(text || '');
     if (commit !== false || !text || !sameDraft) {
       throw new HandoffError('ChatGPT 输入框内已有未发送的正文或附件，请在保留的窗口中核对。');
     }
-    await clearComposer(page, form, editor, selectors);
+    if (await composerReady(page, selectors, expected, filenames, 8000)) return;
+    await removeAttachments(page, form, selectors);
     before = await controls(page, selectors);
-    if (!before || before.running || before.text.trim() || before.files) {
-      throw new HandoffError('ChatGPT 输入框里还有没清掉的旧草稿，请在保留的窗口中核对。');
+    if (!before || before.running || before.files) {
+      throw new HandoffError('ChatGPT 输入框里还有没清掉的旧附件，请在保留的窗口中核对。');
     }
   }
   if (text) {
     if (!targetMatches()) throw new HandoffError('绑定会话在填写正文前发生变化。');
     onMutation();
     await editor.focus();
+    if ((await controls(page, selectors))?.text.trim()) {
+      await page.keyboard.press('Control+A').catch(() => {});
+      await page.keyboard.press('Delete').catch(() => {});
+      await page.waitForTimeout(300);
+    }
     await editor.evaluate((element, value) => {
       if (element instanceof HTMLTextAreaElement) return;
       const clipboardData = new DataTransfer();
@@ -211,60 +292,7 @@ async function submit(page, targetMatches, text, files, onMutation, selectors = 
     onMutation();
     await upload(page, form, files, targetMatches);
   }
-  const expected = text.replace(/\r\n?/g, '\n').trimEnd();
-  try {
-    await page.waitForFunction(({ selectors, composer, expected, count, filenames }) => {
-      const candidates = [...document.querySelectorAll(selectors.editor)].filter(node => node.getClientRects().length &&
-        getComputedStyle(node).visibility !== 'hidden');
-      const element = candidates.length === 1 ? candidates[0] : null;
-      const form = element?.closest(composer);
-      if (!form || [...form.querySelectorAll(selectors.stop)].some(button => button.getClientRects().length &&
-        getComputedStyle(button).visibility !== 'hidden')) return false;
-      const normalize = text => text.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').trimEnd();
-      function inline(node) {
-        if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
-        if (node.nodeName === 'BR') return '\n';
-        return [...node.childNodes].map(inline).join('');
-      }
-      const paragraphs = [];
-      let plain = '';
-      for (const node of element.childNodes) {
-        if (node.nodeName === 'P' || node.nodeName === 'DIV') {
-          if (plain) paragraphs.push(plain);
-          plain = '';
-          paragraphs.push(node.childNodes.length === 1 && node.firstChild.nodeName === 'BR' ? '' : inline(node));
-        } else {
-          plain += inline(node);
-        }
-      }
-      if (plain || !paragraphs.length) paragraphs.push(plain);
-      const current = normalize(element instanceof HTMLTextAreaElement ? element.value : paragraphs.join('\n'));
-      const senders = [...form.querySelectorAll(selectors.send)].filter(button => button.getClientRects().length);
-      if (current !== normalize(expected) || senders.length !== 1 || senders[0].disabled ||
-          senders[0].getAttribute('aria-disabled') === 'true' ||
-          form.querySelector('[role="progressbar"], [aria-busy="true"]')) return false;
-      const visibleWarnings = [...document.querySelectorAll('[role="alert"]')].filter(item => item.getClientRects().length);
-      if (visibleWarnings.some(item => /upload failed|upload limit|unsupported file|上传失败|上传限额|不支持的文件/i.test(item.innerText))) return false;
-      const removers = form.querySelectorAll(selectors.remove).length;
-      if (removers) return removers === count;
-      if (!count) return true;
-      const labels = [...form.querySelectorAll('[title], img[alt], [aria-label]')]
-        .filter(item => !element.contains(item))
-        .flatMap(item => [item.getAttribute('title'), item.getAttribute('alt'), item.getAttribute('aria-label')]);
-      const captions = [];
-      const walker = document.createTreeWalker(form, NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        if (!element.contains(node) && node.parentElement?.getClientRects().length) {
-          captions.push(node.nodeValue.trim());
-        }
-      }
-      const flat = value => value.replace(/\s*[(（]\d+[)）]/g, '').replace(/\u00a0/g, ' ').trim();
-      return filenames.every(name => [...labels, ...captions]
-        .some(value => typeof value === 'string' && value && flat(value).includes(flat(name))));
-    }, { selectors, composer: COMPOSER, expected, count: files.length, filenames: files.map(file => path.basename(file)) },
-    { timeout: 180000 });
-  } catch {
+  if (!await composerReady(page, selectors, expected, filenames, 180000)) {
     throw new HandoffError('无法确认正文和所有附件均已就绪，请在 ChatGPT 中核对。');
   }
   if (!targetMatches()) throw new HandoffError('绑定会话在发送前发生变化。');
