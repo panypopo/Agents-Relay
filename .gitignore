@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Node
+node_modules/
+
+# 本地运行数据：数据库、附件缓存、CLI 交接目录、独立浏览器配置
+.relay-qa/
+.ai-relay/
+chatgpt-browser/
+*.db
+*.log
+
+# 发布包
+*.zip
