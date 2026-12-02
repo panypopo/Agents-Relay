@@ -414,7 +414,7 @@
     skipped: '跳过', extended: '延长', renewed: '续命', accepted: '验收通过',
     item_started: '卡片开工', item_released: '卡片释放', item_blocked: '卡片阻塞',
     item_unblocked: '解除阻塞', item_moved: '卡片移动', web_filled: '已填入网页',
-    auto_retry: '自动救场', repair: '要求重发',
+    auto_retry: '自动救场', repair: '要求重发', draft_saved: '草稿已存',
   };
 
   const clock = (at) => {
