@@ -99,6 +99,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         return any(key and secrets.compare_digest(key, self.server_ref.token) for key in keys)
 
     def send(self, status, body, content_type="application/json; charset=utf-8", extra=None):
+        if body is None:
+            # 有的命令本来就是“做完就完”，没有返回值。别拿 None 去算长度，
+            # 那会把连接直接掐断，前端只看到一句“卡住了”。
+            body = {"ok": True}
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
         elif isinstance(body, str):
@@ -122,7 +126,16 @@ class RelayHandler(BaseHTTPRequestHandler):
             body = page.read_text(encoding="utf-8")
             return self.send(200, body, "text/html; charset=utf-8",
                              {"Set-Cookie": f"relay_key={self.server_ref.token}; Path=/; SameSite=Lax"})
+        if parsed.path in {"/app.js", "/app.css"}:
+            asset = Path(__file__).with_name("web") / parsed.path.lstrip("/")
+            if not asset.is_file():
+                return self.send(404, {"error": "没有这个资源"})
+            kind = "text/javascript; charset=utf-8" if asset.suffix == ".js" else "text/css; charset=utf-8"
+            return self.send(200, asset.read_text(encoding="utf-8"), kind)
         if parsed.path == "/state":
+            quick = getattr(self.server_ref.app, "quick_state", None)
+            if quick is not None:
+                return self.send(200, quick())
             return self.answer({"cmd": "state", "payload": {}})
         if parsed.path.startswith("/file/"):
             parts = parsed.path.split("/", 3)

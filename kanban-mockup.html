@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AI 协同中转 · 敏捷看板</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
+    background: #f4f5f7;
+    color: #1d2330;
+    display: flex;
+  }
+  .sidebar {
+    width: 214px; flex: 0 0 214px; height: 100%;
+    background: #141822; color: #d8dde8;
+    display: flex; flex-direction: column;
+    padding: 18px 14px 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 2px 4px 18px; }
+  .brand-mark {
+    width: 34px; height: 34px; border-radius: 9px;
+    background: linear-gradient(135deg, #6f7bf7, #45c5b1);
+    display: grid; place-items: center;
+    font-size: 13px; font-weight: 800; color: #fff; letter-spacing: -.5px;
+  }
+  .brand-name { font-size: 15px; font-weight: 700; color: #fff; line-height: 1.2; }
+  .brand-sub { font-size: 10px; color: #788196; letter-spacing: .14em; margin-top: 3px; }
+  .nav { display: flex; flex-direction: column; gap: 2px; margin-bottom: 22px; }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px;
+    height: 36px; padding: 0 10px; border-radius: 8px;
+    font-size: 12.5px; color: #9aa3b5;
+  }
+  .nav-item.active { background: #242a38; color: #fff; }
+  .nav-icon { width: 16px; height: 16px; opacity: .9; }
+  .nav-dot { width: 6px; height: 6px; border-radius: 50%; background: #6f7bf7; margin-left: auto; }
+  .section-label {
+    font-size: 10px; color: #6f788c; letter-spacing: .12em;
+    padding: 0 6px 8px; display: flex; justify-content: space-between;
+  }
+  .flow-list { display: flex; flex-direction: column; gap: 5px; }
+  .flow {
+    border-radius: 9px; padding: 9px 9px 8px; background: transparent;
+    border: 1px solid transparent;
+  }
+  .flow.active { background: #202633; border-color: #30384a; }
+  .flow-top { display: flex; align-items: center; gap: 7px; }
+  .flow-name { font-size: 12px; color: #dfe4ef; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .flow-meta { font-size: 10px; color: #737d93; margin-top: 5px; padding-left: 15px; }
+  .flow-status { width: 7px; height: 7px; border-radius: 50%; background: #49b68a; flex: 0 0 auto; }
+  .flow-status.warn { background: #e18a3f; }
+  .flow-status.done { background: #6f7bf7; }
+  .count {
+    margin-left: auto; min-width: 18px; height: 17px; border-radius: 5px;
+    background: #2b3345; color: #9fa9bf; font-size: 10px;
+    display: grid; place-items: center; padding: 0 5px;
+  }
+  .count.red { background: #48282e; color: #ff9aa8; }
+  .new-flow {
+    height: 38px; border: 0; border-radius: 9px;
+    background: #eef0ff; color: #313b68; font-weight: 700; font-size: 12px;
+    margin-top: 13px; cursor: pointer;
+  }
+  .sidebar-foot { margin-top: auto; border-top: 1px solid #262d3b; padding: 13px 4px 0; }
+  .user { display: flex; align-items: center; gap: 9px; }
+  .avatar {
+    width: 28px; height: 28px; border-radius: 50%;
+    background: #3d465b; color: #fff; font-size: 11px; font-weight: 700;
+    display: grid; place-items: center;
+  }
+  .user-name { font-size: 11.5px; color: #dfe4ef; }
+  .user-sub { font-size: 10px; color: #707a90; margin-top: 2px; }
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; }
+  .topbar {
+    height: 90px; flex: 0 0 90px; padding: 15px 20px 12px 22px;
+    display: flex; align-items: flex-start; gap: 14px;
+    background: #fff; border-bottom: 1px solid #e3e6eb;
+  }
+  .title-wrap { min-width: 0; }
+  .crumb { font-size: 10.5px; color: #8a93a3; letter-spacing: .04em; margin-bottom: 5px; }
+  .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .title { font-size: 21px; font-weight: 800; letter-spacing: -.03em; color: #171d29; }
+  .pill {
+    height: 22px; border-radius: 6px; padding: 0 8px;
+    font-size: 10px; display: inline-flex; align-items: center; gap: 5px;
+    background: #f0f2f5; color: #5c6575; font-weight: 600;
+  }
+  .pill.green { background: #e8f6ef; color: #247454; }
+  .pill.orange { background: #fff0e1; color: #a2551c; }
+  .pill.red { background: #fdecef; color: #b33b51; }
+  .dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+  .top-stats { display: flex; gap: 18px; margin-top: 10px; }
+  .stat { font-size: 10.5px; color: #8a93a3; }
+  .stat b { color: #1d2330; font-size: 13px; margin-right: 3px; }
+  .top-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; padding-top: 3px; }
+  .icon-btn {
+    width: 32px; height: 32px; border: 1px solid #e2e6ec; border-radius: 8px;
+    background: #fff; display: grid; place-items: center; color: #596273;
+  }
+  .icon-btn svg { width: 15px; height: 15px; }
+  .auto-toggle {
+    height: 32px; border-radius: 8px; border: 1px solid #cfe2da;
+    background: #f2faf6; color: #247454; font-size: 11px; font-weight: 700;
+    display: flex; align-items: center; gap: 7px; padding: 0 10px;
+  }
+  .switch { width: 26px; height: 15px; border-radius: 99px; background: #3e9b76; position: relative; }
+  .switch::after { content: ""; width: 11px; height: 11px; border-radius: 50%; background: #fff; position: absolute; right: 2px; top: 2px; }
+  .primary {
+    height: 32px; border: 0; border-radius: 8px; padding: 0 13px;
+    background: #4d5bd6; color: #fff; font-size: 11.5px; font-weight: 700;
+    display: flex; align-items: center; gap: 7px;
+  }
+  .board-wrap { flex: 1; min-height: 0; padding: 14px 16px 12px; display: flex; flex-direction: column; }
+  .board-toolbar {
+    height: 28px; flex: 0 0 28px; display: flex; align-items: center; gap: 7px;
+    margin-bottom: 9px; color: #697386; font-size: 10.5px;
+  }
+  .filter-chip {
+    height: 23px; border: 1px solid #dfe3e9; background: #fff; border-radius: 6px;
+    padding: 0 8px; display: flex; align-items: center; gap: 5px; color: #596273; font-weight: 600;
+  }
+  .filter-chip.active { border-color: #c9d0f5; background: #f0f2ff; color: #3d48ac; }
+  .toolbar-right { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+  .sync { color: #8f98a8; font-size: 10px; }
+  .board {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px;
+  }
+  .column {
+    min-width: 0; border-radius: 12px; background: #eceef2;
+    border: 1px solid #e0e3e9;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .column-head {
+    flex: 0 0 auto; padding: 12px 11px 9px;
+    display: flex; align-items: center; gap: 7px;
+  }
+  .col-mark { width: 7px; height: 7px; border-radius: 2px; background: #9aa4b8; }
+  .col-mark.purple { background: #7c83df; }
+  .col-mark.blue { background: #5a91db; }
+  .col-mark.orange { background: #e0a04c; }
+  .col-mark.red { background: #da6b7a; }
+  .col-mark.green { background: #51ad86; }
+  .col-title { font-size: 11.5px; font-weight: 800; color: #354052; letter-spacing: .01em; }
+  .col-count {
+    min-width: 18px; height: 16px; padding: 0 4px; border-radius: 5px;
+    background: #dfe3e9; color: #586274; font-size: 9.5px; font-weight: 700;
+    display: grid; place-items: center;
+  }
+  .wip {
+    margin-left: auto; font-size: 9px; color: #8f98a8; border: 1px dashed #c7ccd5;
+    border-radius: 4px; padding: 2px 5px;
+  }
+  .cards { flex: 1; min-height: 0; overflow: hidden; padding: 0 9px 10px; display: flex; flex-direction: column; gap: 8px; }
+  .card {
+    position: relative; background: #fff; border: 1px solid #e1e4e9; border-radius: 10px;
+    padding: 10px 10px 9px; box-shadow: 0 1px 2px rgba(20, 28, 45, .04);
+    overflow: hidden;
+  }
+  .card.designing { border-color: #c9cef7; box-shadow: 0 0 0 2px #f1f2ff; }
+  .card.doing { border-color: #bfe3d4; box-shadow: 0 0 0 2px #effaf5; }
+  .card.blocked { border-color: #f0bcc5; box-shadow: 0 0 0 2px #fff3f5; }
+  .card.done { opacity: .76; }
+  .card-top { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .type {
+    height: 16px; border-radius: 4px; padding: 0 4px; font-size: 8.5px; font-weight: 800;
+    display: flex; align-items: center; letter-spacing: .03em;
+  }
+  .type.us { background: #f0efff; color: #5b59b8; }
+  .type.sl { background: #eaf3ff; color: #3977bd; }
+  .prio { height: 16px; border-radius: 4px; padding: 0 4px; font-size: 8.5px; font-weight: 800; display: flex; align-items: center; }
+  .p0 { background: #fdecef; color: #b53b51; }
+  .p1 { background: #fff2df; color: #a76320; }
+  .p2 { background: #f0f2f5; color: #70798a; }
+  .card-id { margin-left: auto; font-size: 9px; color: #9aa3b2; font-weight: 600; }
+  .card-title { font-size: 13px; line-height: 1.35; font-weight: 800; color: #1f2633; letter-spacing: -.01em; }
+  .card-desc { margin-top: 5px; font-size: 10px; line-height: 1.45; color: #7a8495; }
+  .tags { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag { height: 17px; border-radius: 4px; background: #f2f4f7; color: #70798b; font-size: 9px; padding: 0 5px; display: flex; align-items: center; }
+  .tag.warn { background: #fff1e3; color: #aa641e; }
+  .tag.good { background: #eaf7f0; color: #2f815d; }
+  .progress { margin-top: 8px; height: 4px; border-radius: 99px; background: #e9ecf2; overflow: hidden; }
+  .progress > i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, #7c83df, #55c1ad); }
+  .progress-label { display: flex; justify-content: space-between; font-size: 9px; color: #8c95a6; margin-top: 5px; }
+  .card-foot { display: flex; align-items: center; gap: 5px; margin-top: 8px; color: #98a1b1; font-size: 9px; }
+  .mini-avatar {
+    width: 18px; height: 18px; border-radius: 50%; color: #fff; font-size: 8px; font-weight: 800;
+    display: grid; place-items: center; flex: 0 0 auto;
+  }
+  .mini-avatar.c { background: #6270d6; }
+  .mini-avatar.d { background: #369b88; }
+  .foot-right { margin-left: auto; display: flex; align-items: center; gap: 5px; }
+  .alert {
+    margin: 8px -10px -9px; padding: 7px 10px; background: #fff1f3;
+    border-top: 1px solid #f7d4da; color: #ad3c51; font-size: 9.5px;
+    display: flex; align-items: center; gap: 5px;
+  }
+  .alert-actions { margin-left: auto; display: flex; gap: 4px; }
+  .alert-btn { border: 1px solid #eeb8c1; background: #fff; color: #a73c50; border-radius: 4px; font-size: 8.5px; padding: 2px 5px; font-weight: 700; }
+  .empty-hint { border: 1px dashed #d4d8df; border-radius: 9px; padding: 13px 10px; color: #9aa3b1; font-size: 10px; text-align: center; }
+  .done-stack { margin-top: auto; border-top: 1px solid #e3e6eb; padding-top: 8px; color: #7f8898; font-size: 9.5px; display: flex; justify-content: space-between; }
+  .footer {
+    height: 28px; flex: 0 0 28px; padding: 0 18px;
+    display: flex; align-items: center; gap: 14px;
+    border-top: 1px solid #e2e5ea; background: #fff; color: #8b94a3; font-size: 9.5px;
+  }
+  .online { display: flex; align-items: center; gap: 5px; color: #327f5f; font-weight: 700; }
+  .online i { width: 5px; height: 5px; border-radius: 50%; background: #43a77d; }
+  .footer-right { margin-left: auto; display: flex; gap: 14px; }
+</style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">AI</div>
+      <div>
+        <div class="brand-name">协同中转</div>
+        <div class="brand-sub">SPRINT BOARD</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <div class="nav-item active">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="9" rx="1.5"/></svg>
+        工作看板 <span class="nav-dot"></span>
+      </div>
+      <div class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 5h14M5 12h14M5 19h9"/></svg>
+        立项流水线
+      </div>
+      <div class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>
+        执行记录
+      </div>
+    </nav>
+
+    <div class="section-label"><span>工作流</span><span>3</span></div>
+    <div class="flow-list">
+      <div class="flow active">
+        <div class="flow-top"><span class="flow-status"></span><span class="flow-name">青岚问道 · 村庄布局</span><span class="count">5</span></div>
+        <div class="flow-meta">H1 院落 · 第 8 轮 · 自动</div>
+      </div>
+      <div class="flow">
+        <div class="flow-top"><span class="flow-status warn"></span><span class="flow-name">优化人物动作</span><span class="count red">1</span></div>
+        <div class="flow-meta">第 8 轮 · 待核对发送</div>
+      </div>
+      <div class="flow">
+        <div class="flow-top"><span class="flow-status done"></span><span class="flow-name">草地烘焙</span><span class="count">12</span></div>
+        <div class="flow-meta">已验收 · 3 个交付件</div>
+      </div>
+      <div class="flow">
+        <div class="flow-top"><span class="flow-status" style="background:#676f84"></span><span class="flow-name">门扇与交互</span><span class="count">1</span></div>
+        <div class="flow-meta">立项中 · 设计 2/4</div>
+      </div>
+    </div>
+
+    <button class="new-flow">＋ 新建工作流</button>
+
+    <div class="sidebar-foot">
+      <div class="user">
+        <div class="avatar">AI</div>
+        <div><div class="user-name">本地设备</div><div class="user-sub">本地 · 完全访问</div></div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="title-wrap">
+        <div class="crumb">青岚问道 / H1 院落 / Sprint 04</div>
+        <div class="title-row">
+          <div class="title">院门与交互细节</div>
+          <span class="pill green"><i class="dot"></i>自动</span>
+          <span class="pill">第 8 轮</span>
+          <span class="pill orange">WIP 1 / 1</span>
+        </div>
+        <div class="top-stats">
+          <span class="stat"><b>5</b>用户故事</span>
+          <span class="stat"><b>7</b>验收项</span>
+          <span class="stat"><b>2</b>设计切片</span>
+          <span class="stat" style="color:#b34b5c"><b>1</b>阻塞</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button class="icon-btn" title="搜索">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+        </button>
+        <button class="icon-btn" title="筛选">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+        </button>
+        <div class="auto-toggle"><span class="switch"></span>自动执行</div>
+        <button class="primary">＋ 新建工作流</button>
+      </div>
+    </header>
+
+    <section class="board-wrap">
+      <div class="board-toolbar">
+        <span class="filter-chip active">全部故事</span>
+        <span class="filter-chip">P0</span>
+        <span class="filter-chip">仅看阻塞</span>
+        <span class="filter-chip">本周</span>
+        <div class="toolbar-right">
+          <span class="sync">刚刚同步 · ChatGPT + 豆包 CLI</span>
+          <span class="filter-chip">紧凑</span>
+        </div>
+      </div>
+
+      <div class="board">
+        <div class="column">
+          <div class="column-head"><span class="col-mark purple"></span><span class="col-title">需求池</span><span class="col-count">4</span><span class="wip">待澄清 2</span></div>
+          <div class="cards">
+            <div class="card">
+              <div class="card-top"><span class="type us">US</span><span class="prio p1">P1</span><span class="card-id">US-05</span></div>
+              <div class="card-title">门后挂物与生活痕迹</div>
+              <div class="card-desc">门后挂干菜、竹编物件，让院落边界有生活感。</div>
+              <div class="tags"><span class="tag warn">待澄清 2</span><span class="tag">3 AC</span></div>
+              <div class="card-foot"><span class="mini-avatar c">C</span><span>需求官 · 豆包</span><span class="foot-right">12 分钟</span></div>
+            </div>
+            <div class="card">
+              <div class="card-top"><span class="type us">US</span><span class="prio p0">P0</span><span class="card-id">US-06</span></div>
+              <div class="card-title">门扇开合与通行</div>
+              <div class="card-desc">门扇真实开合，开启状态不阻断玩家和 NPC 双向通行。</div>
+              <div class="tags"><span class="tag good">5 AC</span><span class="tag">2.00 m 净宽</span></div>
+              <div class="card-foot"><span class="mini-avatar c">C</span><span>故事已确认</span><span class="foot-right">待设计</span></div>
+            </div>
+            <div class="card">
+              <div class="card-top"><span class="type us">US</span><span class="prio p2">P2</span><span class="card-id">US-07</span></div>
+              <div class="card-title">门环与门闩细节</div>
+              <div class="card-desc">合页、门闩、门环，近景能读出木门的使用方式。</div>
+              <div class="tags"><span class="tag">1 AC</span><span class="tag">可延后</span></div>
+              <div class="card-foot"><span class="mini-avatar c">C</span><span>需求官 · 豆包</span><span class="foot-right">草稿</span></div>
+            </div>
+            <div class="card" style="background:#fbfbfc;border-style:dashed;box-shadow:none">
+              <div class="card-top"><span class="type us">US</span><span class="prio p1">P1</span><span class="card-id">US-08</span></div>
+              <div class="card-title">开门、关门的交互反馈</div>
+              <div class="card-desc">交互提示、音效与状态反馈，不增加新的输入方式。</div>
+              <div class="tags"><span class="tag warn">缺少 1 个验收</span></div>
+              <div class="card-foot"><span class="mini-avatar d">D</span><span>等用户补充</span><span class="foot-right">阻塞</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="column">
+          <div class="column-head"><span class="col-mark blue"></span><span class="col-title">方案设计</span><span class="col-count">3</span><span class="wip">设计中 1</span></div>
+          <div class="cards">
+            <div class="card designing">
+              <div class="card-top"><span class="type us">US</span><span class="prio p0">P0</span><span class="card-id">US-03</span></div>
+              <div class="card-title">双扇木门与尺度</div>
+              <div class="card-desc">按房屋尺度生成双扇木门，门洞净宽保持 2.00 m。</div>
+              <div class="tags"><span class="tag good">故事已确认</span><span class="tag">4 AC</span></div>
+              <div class="progress"><i style="width:68%"></i></div>
+              <div class="progress-label"><span>ChatGPT 正在设计方案</span><span>68%</span></div>
+              <div class="card-foot"><span class="mini-avatar c">C</span><span>方案映射 3/4</span><span class="foot-right">约 2 分钟</span></div>
+            </div>
+            <div class="card">
+              <div class="card-top"><span class="type us">US</span><span class="prio p0">P0</span><span class="card-id">US-04</span></div>
+              <div class="card-title">门扇真实开合</div>
+              <div class="card-desc">不是隐藏/显示，门扇要有铰链、开合角度和碰撞。</div>
+              <div class="tags"><span class="tag good">故事已确认</span><span class="tag">设计队列 #2</span></div>
+              <div class="card-foot"><span class="mini-avatar c">C</span><span>ChatGPT</span><span class="foot-right">等待</span></div>
+            </div>
+            <div class="card done">
+              <div class="card-top"><span class="type us">US</span><span class="prio p1">P1</span><span class="card-id">US-02</span></div>
+              <div class="card-title">墙根联系物</div>
+              <div class="card-desc">缸边桶、柴垛边斧子，先把生活物件之间的关系建立起来。</div>
+              <div class="tags"><span class="tag good">设计完成</span><span class="tag">3 切片</span></div>
+              <div class="card-foot"><span class="mini-avatar c">C</span><span>方案已验收</span><span class="foot-right">09:42</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="column">
+          <div class="column-head"><span class="col-mark orange"></span><span class="col-title">待执行</span><span class="col-count">2</span><span class="wip">队列</span></div>
+          <div class="cards">
+            <div class="card">
+              <div class="card-top"><span class="type sl">SL</span><span class="prio p0">P0</span><span class="card-id">SL-04.1</span></div>
+              <div class="card-title">门扇铰链与开合</div>
+              <div class="card-desc">按设计切片实现双扇门铰链、开合角度与碰撞，不改院墙。</div>
+              <div class="tags"><span class="tag good">设计已验收</span><span class="tag">3 文件</span><span class="tag">依赖 US-03</span></div>
+              <div class="card-foot"><span class="mini-avatar d">D</span><span>豆包 CLI</span><span class="foot-right">下一轮</span></div>
+            </div>
+            <div class="card">
+              <div class="card-top"><span class="type sl">SL</span><span class="prio p1">P1</span><span class="card-id">SL-02.1</span></div>
+              <div class="card-title">缸边桶与柴垛斧子</div>
+              <div class="card-desc">把两件联系物贴墙摆放，留出 1.0 m 西侧通行净宽。</div>
+              <div class="tags"><span class="tag good">设计已验收</span><span class="tag warn">等待 P0 完成</span></div>
+              <div class="card-foot"><span class="mini-avatar d">D</span><span>豆包 CLI</span><span class="foot-right">排队</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="column">
+          <div class="column-head"><span class="col-mark green"></span><span class="col-title">执行中</span><span class="col-count">1</span><span class="wip">1 / 1</span></div>
+          <div class="cards">
+            <div class="card doing">
+              <div class="card-top"><span class="type sl">SL</span><span class="prio p0">P0</span><span class="card-id">SL-03.1</span></div>
+              <div class="card-title">菜畦从睡莲叶改成菜苗</div>
+              <div class="card-desc">细长不规则叶片、方向与深浅差异，远看读出是一畦菜。</div>
+              <div class="tags"><span class="tag good">豆包执行中</span><span class="tag">第 8 轮</span><span class="tag">3 文件</span></div>
+              <div class="progress"><i style="width:42%"></i></div>
+              <div class="progress-label"><span>CLI 运行 12 分钟</span><span>42%</span></div>
+              <div class="card-foot"><span class="mini-avatar d">D</span><span>豆包 CLI</span><span class="foot-right">查看日志 →</span></div>
+            </div>
+            <div class="empty-hint">WIP 已满<br>完成当前任务后才能拉入新卡</div>
+          </div>
+        </div>
+
+        <div class="column">
+          <div class="column-head"><span class="col-mark red"></span><span class="col-title">待验收</span><span class="col-count">1</span><span class="wip">需人工</span></div>
+          <div class="cards">
+            <div class="card blocked">
+              <div class="card-top"><span class="type sl">SL</span><span class="prio p0">P0</span><span class="card-id">SL-03.2</span></div>
+              <div class="card-title">扫帚恢复斜靠墙根</div>
+              <div class="card-desc">扫帚头接触地面，竹枝散开，不能穿墙或侵入通行区。</div>
+              <div class="tags"><span class="tag warn">发送结果待核对</span><span class="tag">ChatGPT</span></div>
+              <div class="alert">正文和 4 个附件可能已发出
+                <div class="alert-actions"><button class="alert-btn">已发送</button><button class="alert-btn">未发送</button></div>
+              </div>
+            </div>
+            <div class="card" style="background:#fbfbfc;border-style:dashed;box-shadow:none">
+              <div class="card-top"><span class="type sl">SL</span><span class="prio p1">P1</span><span class="card-id">SL-02.2</span></div>
+              <div class="card-title">晒布垂坠感</div>
+              <div class="card-desc">近景不再是薄板，边缘有布尾和垂坠。</div>
+              <div class="tags"><span class="tag">需下一轮</span></div>
+              <div class="card-foot"><span class="mini-avatar c">C</span><span>等待验收</span><span class="foot-right">待排</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="column">
+          <div class="column-head"><span class="col-mark" style="background:#8d96a8"></span><span class="col-title">已完成</span><span class="col-count">9</span><span class="wip">本周 5</span></div>
+          <div class="cards">
+            <div class="card done">
+              <div class="card-top"><span class="type us">US</span><span class="prio p0">P0</span><span class="card-id">US-01</span></div>
+              <div class="card-title">院落空间与导航</div>
+              <div class="card-desc">院墙、地面、物件与导航主体完成，玩家可真实走入院落。</div>
+              <div class="tags"><span class="tag good">验收通过</span><span class="tag">6 AC</span></div>
+              <div class="card-foot"><span class="mini-avatar c">C</span><span>ChatGPT</span><span class="foot-right">11-28</span></div>
+            </div>
+            <div class="card done">
+              <div class="card-top"><span class="type us">US</span><span class="prio p1">P1</span><span class="card-id">US-02</span></div>
+              <div class="card-title">水缸、柴垛、晾晒架</div>
+              <div class="card-desc">三件生活物件落位，西侧走廊恢复 1.09 m 净宽。</div>
+              <div class="tags"><span class="tag good">验收通过</span><span class="tag">走位验证</span></div>
+              <div class="card-foot"><span class="mini-avatar d">D</span><span>豆包</span><span class="foot-right">11-29</span></div>
+            </div>
+            <div class="done-stack"><span>已折叠 7 张已完成卡片</span><span>查看全部 →</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span class="online"><i></i>ChatGPT 已连接</span>
+      <span>豆包 CLI · 村庄布局 第 8 轮</span>
+      <span>附件缓存 99 MB</span>
+      <span class="footer-right"><span>127.0.0.1:8799</span><span>最后同步 10:42:08</span></span>
+    </footer>
+  </main>
+</body>
+</html>

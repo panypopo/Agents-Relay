@@ -14,3 +14,17 @@ chatgpt-browser/
 
 # 发布包
 *.zip
+
+# 探针 / 调试脚本与截图（本地诊断用，不进仓库）
+probe_*.cjs
+.dump-inputs.cjs
+.grass-probe.cjs
+relay_probe*.png
+
+# 本地临时目录、运行态与 vendored 依赖
+.tmp/
+watch/
+_libs/
+
+# 本地会话导出草稿
+ChatGPT最新回复-*.md

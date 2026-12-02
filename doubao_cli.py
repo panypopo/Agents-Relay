@@ -16,6 +16,7 @@ MAX_INPUT_CHARS = 262_144
 MAX_EVENT_BYTES = 32 * 1024 * 1024
 MAX_HISTORY_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+DELIVERY_FILES = 4
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ATTENTION = re.compile(
     r'(?i)interaction_ask_block|requires_action|approval_required|permission_denied|'
@@ -42,6 +43,33 @@ WINDOWS_IMAGE_PATH = re.compile(
 )
 
 
+def answer_only(text):
+    lines = text.splitlines()
+    cut = 0
+    for number, line in enumerate(lines):
+        if line.strip() == "继续处理任务":
+            cut = number + 1
+    if not cut:
+        for number, line in enumerate(lines):
+            if re.match(r"^(?:已读取\s|Write file\s|已写入\s|运行命令|执行命令)", line.strip()):
+                cut = number + 1
+    if cut:
+        while cut < len(lines):
+            line = lines[cut].strip()
+            if (not line or line == "继续处理任务" or line.startswith("Path:") or
+                    line.startswith("C:\\") or
+                    re.match(r"^(?:已读取\s|Write file\s|已写入\s|运行命令|执行命令)", line) or
+                    re.fullmatch(r"[^\\/:*?\"<>|]+\.(?:md|txt|csv|json|log|png|jpg|jpeg|gif|pdf|py|gd|tscn|tres)",
+                                 line, re.IGNORECASE)):
+                cut += 1
+                continue
+            break
+        answer = "\n".join(lines[cut:]).strip()
+        if answer:
+            return answer
+    return text
+
+
 def latest_reply(output):
     data = output.read(MAX_HISTORY_BYTES + 1)
     if len(data) > MAX_HISTORY_BYTES:
@@ -61,7 +89,7 @@ def latest_reply(output):
                 continue
             if not isinstance(response, str):
                 raise ValueError("豆包 CLI 返回了未知的回复格式，请手动导入最新回复")
-            return response
+            return answer_only(response)
         raise ValueError("已绑定的豆包会话尚无可导入的回复")
     raise ValueError("无法识别豆包 CLI 的历史导出，请检查 CLI 版本和登录状态")
 
@@ -217,6 +245,10 @@ def stage(project, run_id, items, get_path, text):
     if base.resolve() != base:
         raise ValueError("项目的 .ai-relay 目录必须位于项目内部")
     workspace = base / run_id
+    # 重试会复用同一个草稿号：上一轮的暂存目录还在就先清掉，
+    # 否则 mkdir 撞已存在（WinError 183），整轮连启动都到不了。
+    if workspace.exists():
+        shutil.rmtree(workspace, ignore_errors=True)
     workspace.mkdir()
     output = workspace / "output"
     output.mkdir()
@@ -228,16 +260,22 @@ def stage(project, run_id, items, get_path, text):
         shutil.copyfile(get_path(item), path)
         if file_sha256(path) != item["sha256"]:
             raise ValueError(f"暂存附件已变化：{item['name']}")
-        files.append(path.relative_to(root).as_posix())
-    output_name = output.relative_to(root).as_posix()
+        files.append(str(path.resolve()))
+    output_name = str(output.resolve())
     handoff = [
         text,
         "本轮工作目录由中转工具指定。只处理用户授权范围内的本地文件，保留工具审批。",
         f"把要随报告交给 ChatGPT 的产物保存到 `{output_name}/`，不要批量复制项目源文件。"
+        f"交付附件最多 {DELIVERY_FILES} 个，超过视为不合格。"
+        "多张截图、对比图或过程图必须先拼接成一张拼图/长图，只保留信息量最高的机位；"
+        "禁止把同一组的多张图片分开交付。"
+        "不要上传视频；需要动态证据时交付 GIF，或把关键帧拼进同一张图。"
+        "多个文本、数据、日志合并成一份 Markdown 报告；不要单独交付原始日志、CSV、JSON、缩略图和重复截图，"
+        "除非用户明确要求逐个文件交付。"
         "请保留原扩展名。交付文件写完后再结束任务。",
     ]
     if files:
-        handoff.append("本轮随任务附带的原始文件，可通过本地文件工具读取：\n" +
+        handoff.append("本轮随任务附带的原始文件，可通过本地文件工具读取（以下为绝对路径）：\n" +
                        "\n".join(f"- `{path}`" for path in files))
     prompt = "\n\n".join(handoff)
     payload = prompt.encode("utf-8")
@@ -283,6 +321,18 @@ def stop(process):
         if run.returncode and process.poll() is None:
             raise OSError("无法停止豆包 CLI 进程，请在豆包中核对任务状态")
         process.wait(timeout=5)
+
+
+def has_result(log):
+    """日志里是否已经出现结束事件：进程结束得更早、回执没写下来时用它兜底。"""
+    try:
+        with log.open("rb") as stream:
+            for event in events(stream):
+                if event.get("type") == "result":
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def terminal(log, returncode, expected):

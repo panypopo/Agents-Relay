@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>别来回复制了：给独立开发搭一条 ChatGPT 网页 ⇄ 豆包 的自动流水线</title>
+<style>
+  body { margin: 0; background: #f7f7f7; }
+  .page { max-width: 700px; margin: 0 auto; background: #ffffff; padding: 28px 20px 40px; }
+</style>
+</head>
+<body>
+<section class="page" style="max-width:700px;margin:0 auto;padding:28px 20px 44px;background:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;">
+
+  <h1 style="margin:0 0 10px;font-size:24px;line-height:1.45;color:#111111;font-weight:700;letter-spacing:-0.2px;">别来回复制了：给独立开发搭一条 ChatGPT 网页 ⇄ 豆包 的自动流水线</h1>
+  <p style="margin:0 0 28px;padding-bottom:18px;border-bottom:1px solid #eeeeee;font-size:15px;line-height:1.7;color:#666666;">一个跑在 Windows 上的本地小工具，MIT 开源。把网页模型和命令行 CLI 之间来回搬的草稿、附件、回执全接过去。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">我在做独立游戏开发，手头串着好几个 AI 工具，这套分工是琢磨了一阵才定下来的。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">先说额度这事。ChatGPT Codex 的额度掉得特别快，几个稍微硬一点的问题，5 小时那点额度就见底了。但它网页版的聊天对话不算在这份用量里，等于白用。另外我买了个豆包工作年包，上面的 deepseek v4.1 flash 模型倍率 0.01x，便宜到基本可以忽略。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">所以我的打算很直接：Codex 那点额度（gpt6.2 sol、astra 这类）留给真正复杂的问题；设计、来回聊思路，放 ChatGPT 网页版；中等繁琐的开发任务，丢给豆包跑。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">想法没问题，问题出在两头不连通。手动跑了一阵：ChatGPT 那边回完，我把答复贴到豆包，图片一张一张复制过去；豆包跑完，回执、日志、截图再贴回 ChatGPT，同样的工序再来一遍。一轮两轮还行，几轮下来时间全耗在粘贴板上了。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">忍了一阵，就自己写了这个工具，<span style="font-weight:600;color:#111111;">AI 协同中转</span>。它对我的用处主要是两块：一是把双手解放出来，任务流能自己往下走，晚上睡觉的时候也能继续跟进；二是整体成本压得极低，不用一边干活一边盯着额度和账单焦虑。</p>
+
+  <section style="margin:32px 0 14px;padding-left:10px;border-left:4px solid #16a34a;font-size:18px;font-weight:700;color:#111111;line-height:1.5;">为什么是这个分工</section>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">贵额度只用在硬问题上。Codex 额度稀缺，拆任务、挑毛病这种反复来回的对话，放在不计用量的网页版里做，不花那份钱。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">便宜模型放手干。豆包那个 flash 倍率极低，读文件、跑命令、改代码这类中等任务交给它，跑多轮也不心疼。</p>
+
+  <section style="margin:20px 0;padding:14px 16px;background:#f3faf6;border-left:4px solid #16a34a;border-radius:0 6px 6px 0;">
+    <p style="margin:0;font-size:15px;line-height:1.8;color:#2f4f43;">想归想，干归干。中间来回递东西这步，不该再占人，交给工具。</p>
+  </section>
+
+  <section style="margin:32px 0 14px;padding-left:10px;border-left:4px solid #16a34a;font-size:18px;font-weight:700;color:#111111;line-height:1.5;">它到底干啥</section>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">跑在 Windows 上，Python 写的界面，启动时顺带开个网页端，手机连同一个 Wi-Fi 就能看到同一份状态。数据存在 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">%LOCALAPPDATA%\AIRelay</code>，SQLite 记轮次和事件，附件按 sha256 缓存，回头可以导出 ZIP 翻。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">它自己不调任何模型 API，也不带 Codex，不碰你的模型账号。两边用量各算各的：网页版算订阅，CLI 算 CLI 的额度，中间这层只搬东西、记账。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">具体就几件事：两端回复按固定格式收发，字段对不上直接拦下；草稿正文和附件攒在一起，发之前随便改；图片、日志、PDF 按原始字节收，不收那种文字转述；第几轮、发没发、成没成，重启程序也不丢。</p>
+
+  <section style="margin:32px 0 14px;padding-left:10px;border-left:4px solid #16a34a;font-size:18px;font-weight:700;color:#111111;line-height:1.5;">怎么跑起来</section>
+
+  <p style="margin:0 0 14px;font-size:16px;line-height:1.85;color:#333333;">环境先备齐：带 Tk 的 Python 3.9 以上，Node.js 20 以上，本机装了 Chrome。从源码跑，先在目录里装一次依赖：</p>
+
+  <section style="margin:0 0 20px;padding:14px 16px;background:#f7f8fa;border-radius:8px;text-align:left;font-family:Menlo,Consolas,'Courier New',monospace;font-size:13px;line-height:1.9;color:#333333;white-space:pre-wrap;">npm ci --ignore-scripts</section>
+
+  <p style="margin:0 0 14px;font-size:16px;line-height:1.85;color:#333333;">启动就双击 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">Start-Relay.cmd</code>，或者在目录里跑 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">python app.py</code>。右边会出一行带密钥的地址，形如 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">http://192.168.x.x:8799/?k=…</code>，手机浏览器打开就能操作，不带这个 k 参数的请求直接拒掉。</p>
+
+  <p style="margin:0 0 14px;font-size:16px;line-height:1.85;color:#333333;">绑 ChatGPT 这边：打开一个已有会话，地址栏复制 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">https://chatgpt.com/c/…</code>。点「登录专用 ChatGPT 浏览器」，在弹出来的 Chrome 里登一次。这个配置跟你平时浏览用的是分开的，登完关掉就行。</p>
+
+  <p style="margin:0 0 14px;font-size:16px;line-height:1.85;color:#333333;">绑执行端：终端先跑 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">doubao login</code>。回到工具，豆包执行方式选「CLI 绑定已有会话」，点「读取已有会话」，按标题或 ID 挑一条；再选个项目目录，以后每轮命令都在这儿跑。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;">然后建工作流：最大轮数、单轮时限、总时限填好，允许读写的目录加成授权目录。写下这轮目标，点开始任务。设置从下一个任务生效，改完不用重启。</p>
+
+  <img src="https://raw.githubusercontent.com/panypopo/Agents-Relay/main/docs/screenshots/workflow-setting.png" style="width:100%;display:block;margin:6px 0 6px;border-radius:8px;border:1px solid #eeeeee;">
+  <p style="margin:0 0 20px;font-size:13px;line-height:1.6;color:#999999;text-align:center;">工作流设置：会话地址、执行方式、授权目录、轮数和时限都在这一页</p>
+
+  <section style="margin:32px 0 14px;padding-left:10px;border-left:4px solid #16a34a;font-size:18px;font-weight:700;color:#111111;line-height:1.5;">一轮下来是个什么流程</section>
+
+  <p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">流程不长，五个环节，对照你现在的手工流程看，省掉的是中间那几步：</p>
+
+  <section style="margin:0 0 6px;padding:11px 14px;border:1px solid #e5e7eb;border-radius:8px;text-align:center;font-size:15px;color:#111111;background:#ffffff;">你写下目标：工作流 · 轮数 · 时限</section>
+  <p style="margin:0;text-align:center;font-size:14px;color:#9ca3af;line-height:1.4;">↓</p>
+  <section style="margin:0 0 6px;padding:11px 14px;border:1px solid #d7e9df;border-radius:8px;text-align:center;font-size:15px;color:#111111;background:#f6fbf8;">ChatGPT 网页：拆任务 / 审结果 / 给结论</section>
+  <p style="margin:0;text-align:center;font-size:14px;color:#9ca3af;line-height:1.4;">↓ 控制区 + 任务正文</p>
+  <section style="margin:0 0 6px;padding:11px 14px;border:1px solid #e5e7eb;border-radius:8px;text-align:center;font-size:15px;color:#111111;background:#ffffff;">中转工具：校验协议 · 存草稿 · 缓存附件 · 记轮次</section>
+  <p style="margin:0;text-align:center;font-size:14px;color:#9ca3af;line-height:1.4;">↓ 草稿和附件落进 input/</p>
+  <section style="margin:0 0 6px;padding:11px 14px;border:1px solid #e5e7eb;border-radius:8px;text-align:center;font-size:15px;color:#111111;background:#ffffff;">豆包 CLI：在项目目录里跑命令、改文件、跑测试</section>
+  <p style="margin:0;text-align:center;font-size:14px;color:#9ca3af;line-height:1.4;">↓ 产物落进 output/，带一封执行报告</p>
+  <section style="margin:0 0 6px;padding:11px 14px;border:1px solid #d7e9df;border-radius:8px;text-align:center;font-size:15px;color:#111111;background:#f6fbf8;">中转工具：按字节收回附件，拼成审阅草稿</section>
+  <p style="margin:0;text-align:center;font-size:14px;color:#9ca3af;line-height:1.4;">↓</p>
+  <section style="margin:0 0 18px;padding:11px 14px;border:1px solid #e5e7eb;border-radius:8px;text-align:center;font-size:15px;color:#111111;background:#ffffff;">ChatGPT 审阅：ACCEPT 收工，REWORK 进下一轮，PAUSE 停下等你</section>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">两边回复靠三个标签块对齐，标签独占一行：</p>
+
+  <section style="margin:0 0 12px;padding:14px 16px;background:#f7f8fa;border-radius:8px;text-align:left;font-family:Menlo,Consolas,'Courier New',monospace;font-size:13px;line-height:1.9;color:#333333;white-space:pre-wrap;">[RELAY_CONTROL]
+ACTION=EXECUTE
+WORKFLOW_ID=…
+TASK_ID=…
+ROUND=1
+APPROVAL=NONE
+[/RELAY_CONTROL]
+
+[RELAY_PROMPT]
+这轮要干的那一件事
+[/RELAY_PROMPT]</section>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">执行端交回来的是 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">RELAY_RESULT</code>（DONE / FAILED / BLOCKED，标了要不要人工介入）加一段 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">RELAY_REPORT</code>（改了哪些文件、跑了什么命令、交付物是谁）。轮次或者字段对不上，工具就停在待核对，不会猜着往下走。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">还有个事：执行报告里要是混进一行长得像指令的东西，工具只当资料看，不拿它当命令。免得执行端反过来给规划端串味。</p>
+
+  <img src="https://raw.githubusercontent.com/panypopo/Agents-Relay/main/docs/screenshots/desktop.png" style="width:100%;display:block;margin:6px 0 6px;border-radius:8px;border:1px solid #eeeeee;">
+  <p style="margin:0 0 20px;font-size:13px;line-height:1.6;color:#999999;text-align:center;">主界面：左边工作流，中间草稿和附件缩略图，右边会话绑定与状态</p>
+
+  <section style="margin:32px 0 14px;padding-left:10px;border-left:4px solid #16a34a;font-size:18px;font-weight:700;color:#111111;line-height:1.5;">自动还是手动</section>
+
+  <p style="margin:0 0 12px;font-size:16px;line-height:1.85;color:#333333;"><span style="font-weight:600;color:#111111;">自动</span>：草稿确认后，工具自己把正文和附件填进 ChatGPT 会话，逐件核对文件名，然后点发送；豆包那轮跑完，回执和产物也自动发回去。想睡前挂着跑几轮就用这个。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;"><span style="font-weight:600;color:#111111;">只填不发</span>：正文贴好、附件传好、文件名对上，然后停在发送键前面，浏览器窗口留着，自己按。我平时基本用这个，最后一眼还是想自己过一遍。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;">不在电脑边上的时候，手机连同一个 Wi-Fi 开网页端，改草稿、传图、确认已发送都行。电脑端点了按钮，手机那边两秒内同步，反过来也一样。不在一个网段就挂 Tailscale，右边会多一行 100.x 的地址。</p>
+
+  <img src="https://raw.githubusercontent.com/panypopo/Agents-Relay/main/docs/screenshots/web-mobile.png" style="width:66%;display:block;margin:6px auto 6px;border-radius:8px;border:1px solid #eeeeee;">
+  <p style="margin:0 0 20px;font-size:13px;line-height:1.6;color:#999999;text-align:center;">网页端，412px 宽度，手机上看的就是这份状态</p>
+
+  <section style="margin:32px 0 14px;padding-left:10px;border-left:4px solid #16a34a;font-size:18px;font-weight:700;color:#111111;line-height:1.5;">丑话说前头</section>
+
+  <p style="margin:0 0 12px;padding-left:1.4em;text-indent:-1.4em;font-size:16px;line-height:1.85;color:#333333;">· 真机跑通的只有 <span style="font-weight:600;">ChatGPT 网页 ⇄ 豆包 CLI</span> 这一组。Codex、Claude 网页、DeepSeek Harness、Trae 都还没接进来；工具也不替你操作 Codex 额度，硬问题那端还是你自己把控。要接新执行端，得能给三样东西：稳定的会话标识、在指定目录真执行、文本和文件产物收得回来。</p>
+  <p style="margin:0 0 12px;padding-left:1.4em;text-indent:-1.4em;font-size:16px;line-height:1.85;color:#333333;">· 浏览器自动化吃页面结构。碰到登录、验证页、会话对不上，它会停在投递前把窗口留给你核对，<span style="font-weight:600;">不会自己重发</span>。发没发出去，以你在目标会话里看到的为准。</p>
+  <p style="margin:0 0 12px;padding-left:1.4em;text-indent:-1.4em;font-size:16px;line-height:1.85;color:#333333;">· 一条草稿最多 12 个附件，单个 50 MiB 以内，目标端自己还有上限。</p>
+  <p style="margin:0 0 12px;padding-left:1.4em;text-indent:-1.4em;font-size:16px;line-height:1.85;color:#333333;">· 自动读写网页属于个人使用，合不合规按你用的服务条款自己掂量，这条我不打包票。</p>
+  <p style="margin:0 0 16px;padding-left:1.4em;text-indent:-1.4em;font-size:16px;line-height:1.85;color:#333333;">· 工具不判断风险。草稿标了 <code style="background:#f5f5f5;padding:1px 5px;border-radius:3px;font-size:14px;">APPROVAL=REQUIRED</code> 的时候，删不删、发不发、付不付，自己看清楚再动。</p>
+
+  <section style="margin:32px 0 14px;padding-left:10px;border-left:4px solid #16a34a;font-size:18px;font-weight:700;color:#111111;line-height:1.5;">仓库在这儿</section>
+
+  <p style="margin:0 0 12px;font-size:16px;line-height:1.85;color:#333333;">github.com/panypopo/Agents-Relay，MIT 协议，代码和 README 都在里面。跑起来有问题、想接新执行端、协议想改，欢迎提 issue 或 PR；涉及远端会话的改动，麻烦把两端人工核对的步骤一起写上。</p>
+
+  <p style="margin:0 0 16px;font-size:16px;line-height:1.85;color:#333333;">反正手动搬那套我是回不去了。</p>
+
+  <section style="margin:30px 0 0;padding-top:18px;border-top:1px solid #eeeeee;font-size:13px;line-height:1.7;color:#999999;">本文截图取自本机示例工作流，任务编号、会话地址均已替换，局域网地址和访问密钥已隐去。</section>
+
+</section>
+</body>
+</html>

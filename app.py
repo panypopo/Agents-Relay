@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from contextlib import contextmanager
@@ -19,11 +20,15 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 from urllib.parse import quote
 
+import antigravity_cli
 import doubao_cli
+import maintenance
+import opencode_cli
+import provisioning
+import runtime
 import webui
-from chatgpt_web import ChatGPTWeb
-from cli_dispatch import DoubaoDispatch
-from relay import MAX_FILES, TERMINAL, WAITING, AttachmentOutsideRoots, Relay, file_sha256
+from relay import (BACKOFF, MAX_FILES, TERMINAL, WAITING, AttachmentOutsideRoots, Relay, bare_id,
+                   digest, file_sha256, needs_human)
 
 sys.path.insert(0, str(Path(__file__).with_name("_libs")))
 
@@ -35,32 +40,74 @@ except ImportError:
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 
 
-NAMES = {"planner": "ChatGPT", "executor": "豆包"}
 STATES = {
-    "planning": "等待 ChatGPT 方案", "executing": "等待豆包执行结果",
-    "reviewing": "等待 ChatGPT 审阅", "draft": "草稿待确认",
+    "planning": "等待{planner}方案", "executing": "等待{executor}结果",
+    "reviewing": "等待{planner}审阅", "draft": "草稿待确认",
     "pending": "发送结果待核对", "paused": "暂停",
-    "cli_running": "等待豆包 CLI", "cli_unknown": "豆包 CLI 待核对",
-    "web_running": "发送至 ChatGPT 网页",
+    "cli_running": "等待本地 CLI", "cli_unknown": "本地 CLI 待核对",
+    "web_running": "发送至{planner}网页",
     "accepted": "验收通过", "stopped": "已停止",
 }
+
+
+def planner_name(config=None):
+    """界面上要写真实的那一端：接到哪家就写哪家，别一律叫 ChatGPT。"""
+    return runtime.planner_short(runtime.planner_kind(config or {}))
+
+
+def executor_name(config=None):
+    return runtime.executor_short(runtime.executor_kind(config or {}))
+
+
+def gap(name):
+    """中文里夹英文名要留空格（agy），纯中文名不留（豆包）。"""
+    return f" {name} " if name.isascii() else name
+
+
+def state_label(state, config=None, filling=False):
+    template = "填充{planner}网页" if filling else STATES.get(state, "暂无任务")
+    return template.format(planner=gap(planner_name(config)), executor=gap(executor_name(config)))
 MODES = {"manual": "手动中转", "guided": "协议辅助"}
+CHATGPT_POLL_SECONDS = 60
+# 自动投递失败先自己重试几次再叫人：网页/浏览器抖动是最常见的原因，
+# 每次抖动都弹给人，自动化就失去意义了。
+AUTO_RETRY_LIMIT = 3
+# 浏览器被别的投递占着时多等几轮，但同样要有上限。
+CONTENTION_LIMIT = 6
+BOARD_BG = "#f2f3f6"
+BOARD_COLUMN_BG = "#e9ecf1"
+BOARD_COLORS = {
+    "backlog": ("#7c83df", "#f0efff", "#5b59b8"),
+    "design": ("#5a91db", "#eaf3ff", "#3977bd"),
+    "ready": ("#e0a04c", "#fff2df", "#a76320"),
+    "running": ("#51ad86", "#e8f6ef", "#247454"),
+    "review": ("#da6b7a", "#fdecef", "#b33b51"),
+    "done": ("#8d96a8", "#f0f2f5", "#70798a"),
+}
+PRIORITY_COLORS = {"P0": ("#b53b51", "#fdecef"), "P1": ("#a76320", "#fff2df"),
+                   "P2": ("#70798a", "#f0f2f5")}
+
+
+def run_mode(config):
+    """运行模式只管谁按发送键；协议类型始终沿用 task['mode']。"""
+    config = config or {}
+    return config.get("run_mode") or "manual"
 EVENTS = {
     "start": "启动", "captured": "导入原始回复", "draft_saved": "保存草稿",
     "handoff": "复制中转草稿", "sent": "用户确认已发送", "unsent": "用户确认未发送",
     "paused": "暂停", "resumed": "继续", "accepted": "验收通过",
     "accept": "验收通过", "stop": "停止", "stopped": "停止", "skipped": "跳过本轮",
     "partial": "登记部分发送并停止", "extended": "延长时限",
-    "cli_started": "投递豆包 CLI", "cli_problem": "豆包 CLI 待核对", "cli_takeover": "接管豆包结果",
-    "cli_enabled": "恢复豆包自动发送",
-    "web_started": "投递 ChatGPT 网页", "web_problem": "ChatGPT 网页待核对",
-    "web_fill_started": "填入 ChatGPT 网页", "web_filled": "已填入 ChatGPT 网页",
-    "history_problem": "读取豆包最新回复失败",
-    "planner_history_problem": "读取 ChatGPT 最新回复失败",
+    "cli_started": "投递执行端", "cli_problem": "执行端待核对", "cli_takeover": "接管执行端结果",
+    "cli_enabled": "恢复执行端自动发送",
+    "web_started": "投递网页端", "web_problem": "网页端待核对",
+    "web_fill_started": "填入网页端", "web_filled": "已填入网页端",
+    "history_problem": "读取执行端最新回复失败",
+    "planner_history_problem": "读取规划端最新回复失败",
     "auto_enabled": "启用后续自动投递",
 }
 BACKENDS = ("桌面手动发送", "CLI 绑定已有会话", "CLI 首轮新建会话")
-WEB_SEND = ("手动发送", "确认草稿后自动上传并发送", "豆包完成后自动发送回执和附件")
+WEB_SEND = ("手动发送", "确认草稿后自动上传并发送", "执行端完成后自动发送回执和附件")
 
 
 def event_title(event):
@@ -69,7 +116,7 @@ def event_title(event):
             return "确认已发送并启用自动投递"
         channel = event["data"].get("channel")
         if channel == "web":
-            return "ChatGPT 网页确认发送"
+            return "网页端确认发送"
         if channel == "cli":
             return "CLI 已确认发送"
     return EVENTS.get(event["kind"], event["kind"])
@@ -85,7 +132,7 @@ def field(parent, value, label, row):
     ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
     entry = ttk.Entry(parent, width=57)
     entry.grid(row=row, column=1, sticky="ew", padx=8, pady=3)
-    entry.insert(0, value)
+    entry.insert(0, "" if value is None else value)
     return entry
 
 
@@ -120,29 +167,40 @@ class WorkflowDialog(simpledialog.Dialog):
         button(actions, "添加目录", self.add_root, side="left")
         button(actions, "移除选择", self.remove_root, side="left", padx=3)
         cli = self.options.get("cli")
-        ttk.Label(frame, text="豆包执行方式").grid(row=9, column=0, padx=8, sticky="w")
+        kinds = [(item["kind"], item["label"]) for item in runtime.available(runtime.EXECUTORS)
+                 if item["enabled"]]
+        self.executor_kinds = dict((label, kind) for kind, label in kinds)
+        current = str(self.options.get("executor_type") or (cli or {}).get("type") or "doubao")
+        ttk.Label(frame, text="执行端").grid(row=9, column=0, padx=8, sticky="w")
+        self.executor = ttk.Combobox(frame, values=[label for _, label in kinds], state="readonly")
+        labels = [label for _, label in kinds]
+        label = runtime.executor_label(current)
+        self.executor.current(labels.index(label) if label in labels else 0)
+        self.executor.grid(row=9, column=1, sticky="ew", padx=8, pady=3)
+        ttk.Label(frame, text="本地执行方式").grid(row=10, column=0, padx=8, sticky="w")
         self.backend = ttk.Combobox(frame, values=BACKENDS, state="readonly")
-        self.backend.current(0 if cli is None else 1 if cli["session"] else 2)
-        self.backend.grid(row=9, column=1, sticky="ew", padx=8, pady=3)
-        self.project = field(frame, (cli or {}).get("project", ""), "CLI 项目目录", 10)
-        self.session = field(frame, (cli or {}).get("session", ""), "CLI 会话 ID", 11)
+        self.backend.current(0 if cli is None else 1 if cli.get("session") else 2)
+        self.backend.grid(row=10, column=1, sticky="ew", padx=8, pady=3)
+        self.project = field(frame, (cli or {}).get("project", ""), "CLI 项目目录", 11)
+        self.session = field(frame, (cli or {}).get("session", ""), "CLI 会话 ID", 12)
+        self.model = field(frame, (cli or {}).get("model", ""), "执行端模型（可留空，写法随执行端）", 13)
         controls = ttk.Frame(frame)
-        controls.grid(row=12, column=1, sticky="ew", padx=8, pady=3)
+        controls.grid(row=14, column=1, sticky="ew", padx=8, pady=3)
         button(controls, "选择项目目录", self.choose_project, side="left")
         self.list_button = button(controls, "读取已有会话", self.list_sessions, side="left", padx=4)
         self.session_query = ttk.Entry(controls, width=20)
         self.session_query.pack(side="left", padx=4)
         self.session_query.bind("<KeyRelease>", self.filter_sessions)
         self.sessions = ttk.Combobox(frame, state="disabled")
-        self.sessions.grid(row=13, column=1, sticky="ew", padx=8, pady=3)
+        self.sessions.grid(row=15, column=1, sticky="ew", padx=8, pady=3)
         self.sessions.bind("<<ComboboxSelected>>", self.choose_session)
-        ttk.Label(frame, text="ChatGPT 投递方式").grid(row=14, column=0, padx=8, sticky="w")
+        ttk.Label(frame, text="ChatGPT 投递方式").grid(row=16, column=0, padx=8, sticky="w")
         self.web_mode = ttk.Combobox(frame, values=WEB_SEND, state="readonly")
         self.web_mode.current(2 if self.options.get("chatgpt_after_cli") else int(self.options.get("chatgpt_auto", True)))
-        self.web_mode.grid(row=14, column=1, sticky="ew", padx=8, pady=3)
-        ttk.Label(frame, text="跟随发送会上传豆包本轮交付目录收回的附件。").grid(
-            row=15, column=1, sticky="w", padx=8)
-        ttk.Label(frame, text="执行方式与绑定变更从下一个任务生效。").grid(row=16, column=1, sticky="w", padx=8)
+        self.web_mode.grid(row=16, column=1, sticky="ew", padx=8, pady=3)
+        ttk.Label(frame, text="跟随发送会上传执行端本轮交付目录收回的附件。").grid(
+            row=17, column=1, sticky="w", padx=8)
+        ttk.Label(frame, text="执行方式与绑定变更从下一个任务生效。").grid(row=18, column=1, sticky="w", padx=8)
         return self.entries[0]
 
     def choose_project(self):
@@ -151,13 +209,24 @@ class WorkflowDialog(simpledialog.Dialog):
             self.project.delete(0, "end")
             self.project.insert(0, selected)
 
+    def current_kind(self):
+        return self.executor_kinds.get(self.executor.get()) or "doubao"
+
     def list_sessions(self):
         self.list_button.configure(state="disabled")
         result = queue.Queue()
+        kind = self.current_kind()
+        project = self.project.get().strip()
 
         def read():
             try:
-                result.put(doubao_cli.sessions())
+                if kind == "doubao":
+                    result.put(doubao_cli.sessions())
+                else:
+                    driver = {"opencode": opencode_cli, "antigravity": antigravity_cli}.get(kind)
+                    if driver is None:
+                        raise ValueError(f"{runtime.executor_label(kind)} 暂不支持读取已有会话")
+                    result.put(driver.sessions(project or None))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 result.put(error)
 
@@ -169,10 +238,11 @@ class WorkflowDialog(simpledialog.Dialog):
                 self.session_timer = self.after(150, display)
                 return
             self.list_button.configure(state="normal")
+            name = runtime.executor_label(kind)
             if isinstance(records, Exception):
-                messagebox.showerror("无法读取豆包会话", str(records), parent=self)
+                messagebox.showerror(f"无法读取{name}会话", str(records), parent=self)
             elif not records:
-                messagebox.showinfo("豆包会话", "未找到可选择的会话。", parent=self)
+                messagebox.showinfo(f"{name}会话", "未找到可选择的会话。", parent=self)
             else:
                 self.session_rows = records
                 self.filter_sessions()
@@ -198,9 +268,11 @@ class WorkflowDialog(simpledialog.Dialog):
     def choose_session(self, event):
         identifier, title = self.session_matches[self.sessions.current()]
         self.backend.current(1)
-        for entry, value in ((self.session, identifier), (self.entries[2], title)):
-            entry.delete(0, "end")
-            entry.insert(0, value)
+        self.session.delete(0, "end")
+        self.session.insert(0, identifier)
+        if self.current_kind() == "doubao":
+            self.entries[2].delete(0, "end")
+            self.entries[2].insert(0, title)
 
     def add_root(self):
         selected = filedialog.askdirectory(parent=self)
@@ -216,33 +288,125 @@ class WorkflowDialog(simpledialog.Dialog):
     def validate(self):
         name, chatgpt, doubao, rounds, single, total = [entry.get().strip() for entry in self.entries]
         mode = next(key for key, label in MODES.items() if label == self.mode.get())
+        kind = self.current_kind()
         try:
             cli = None
             if self.backend.current():
                 project, session = self.project.get().strip(), self.session.get().strip()
                 if not project or (self.backend.current() == 1 and not session):
                     raise ValueError("请指定 CLI 项目目录及所选会话 ID")
-                cli = dict(project=project, session=session if self.backend.current() == 1 else "")
+                cli = dict(project=project, session=session if self.backend.current() == 1 else "",
+                           model=self.model.get().strip(), type=kind)
             if self.web_mode.current() == 2 and cli is None:
-                raise ValueError("豆包完成后自动投递需要选择豆包 CLI")
+                raise ValueError("执行端完成后自动投递需要选择本地 CLI")
             self.result = self.save(self.options.get("id"), name, chatgpt, doubao,
                                     list(self.roots.get(0, "end")), mode, int(rounds), int(single), int(total), cli,
-                                    self.web_mode.current() > 0, self.web_mode.current() == 2)
+                                    self.web_mode.current() > 0, self.web_mode.current() == 2,
+                                    executor_type=kind)
             return True
         except (ValueError, OSError, sqlite3.Error) as error:
             messagebox.showerror("无法保存", str(error), parent=self)
             return False
 
 
-def auto_delivery_detail(cli):
+class StoryDialog(simpledialog.Dialog):
+    def __init__(self, parent):
+        super().__init__(parent, "新建用户故事")
+
+    def body(self, frame):
+        ttk.Label(frame, text="标题").grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        self.title_entry = ttk.Entry(frame, width=44)
+        self.title_entry.grid(row=0, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Label(frame, text="优先级").grid(row=1, column=0, sticky="w", padx=8, pady=4)
+        self.priority = ttk.Combobox(frame, values=["P0", "P1", "P2"], state="readonly", width=6)
+        self.priority.set("P1")
+        self.priority.grid(row=1, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(frame, text="验收标准").grid(row=2, column=0, sticky="nw", padx=8, pady=4)
+        self.acceptance = tk.Text(frame, width=44, height=4, wrap="word")
+        self.acceptance.grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Label(frame, text="约束 / 备注").grid(row=3, column=0, sticky="nw", padx=8, pady=4)
+        self.note = tk.Text(frame, width=44, height=3, wrap="word")
+        self.note.grid(row=3, column=1, sticky="ew", padx=8, pady=4)
+        frame.columnconfigure(1, weight=1)
+        return self.title_entry
+
+    def apply(self):
+        title = self.title_entry.get().strip()
+        self.result = {
+            "title": title, "priority": self.priority.get(),
+            "acceptance": self.acceptance.get("1.0", "end-1c").strip(),
+            "note": self.note.get("1.0", "end-1c").strip(),
+        }
+
+    def validate(self):
+        if not self.title_entry.get().strip():
+            messagebox.showwarning("缺少标题", "先写一句能验收的用户故事标题。", parent=self)
+            return False
+        return True
+
+
+class ProvisionDialog(simpledialog.Dialog):
+    def __init__(self, parent, initial=""):
+        self.initial = initial
+        super().__init__(parent, "用户故事立项")
+
+    def body(self, frame):
+        ttk.Label(frame, text="工作流名称").grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        self.name_entry = ttk.Entry(frame, width=46)
+        self.name_entry.grid(row=0, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Label(frame, text="用户诉求").grid(row=1, column=0, sticky="nw", padx=8, pady=4)
+        self.goal_entry = tk.Text(frame, width=46, height=4, wrap="word")
+        self.goal_entry.grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Label(frame, text="本地项目").grid(row=2, column=0, sticky="w", padx=8, pady=4)
+        project_row = ttk.Frame(frame)
+        project_row.grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+        self.project_entry = ttk.Entry(project_row)
+        self.project_entry.insert(0, self.initial)
+        self.project_entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(project_row, text="选择…", command=self.choose).pack(side="left", padx=(6, 0))
+        self.auto_continue = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frame, text="故事没有阻塞问题时自动进入设计", variable=self.auto_continue).grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=8, pady=6)
+        frame.columnconfigure(1, weight=1)
+        return self.name_entry
+
+    def choose(self):
+        folder = filedialog.askdirectory(parent=self, initialdir=self.project_entry.get() or None)
+        if folder:
+            self.project_entry.delete(0, "end")
+            self.project_entry.insert(0, folder)
+
+    def validate(self):
+        if not self.name_entry.get().strip():
+            messagebox.showwarning("缺少名称", "先给这次立项一个工作流名称。", parent=self)
+            return False
+        if not self.goal_entry.get("1.0", "end-1c").strip():
+            messagebox.showwarning("缺少诉求", "先写用户想要什么。", parent=self)
+            return False
+        if not Path(self.project_entry.get().strip()).is_dir():
+            messagebox.showwarning("项目目录无效", "选择具体的本地项目目录。", parent=self)
+            return False
+        return True
+
+    def apply(self):
+        self.result = {
+            "name": self.name_entry.get().strip(),
+            "goal": self.goal_entry.get("1.0", "end-1c").strip(),
+            "project": self.project_entry.get().strip(),
+            "auto_continue": bool(self.auto_continue.get()),
+        }
+
+
+def auto_delivery_detail(cli, config=None):
     if cli:
-        return "以后确认发给豆包 CLI 的草稿后，执行回执和附件会自动发到绑定的 ChatGPT 会话。"
-    return "以后确认 ChatGPT 草稿后，专用 Chrome 会自动上传附件并发送。"
+        return (f"以后确认发给{executor_name(config)}的草稿后，"
+                f"执行回执和附件会自动发到绑定的 {planner_name(config)} 会话。")
+    return f"以后确认 {planner_name(config)} 草稿后，专用 Chrome 会自动上传附件并发送。"
 
 
 class ConfirmSentDialog(simpledialog.Dialog):
-    def __init__(self, parent, target, cli):
-        self.target, self.cli = target, cli
+    def __init__(self, parent, target, cli, config=None):
+        self.target, self.cli, self.config = target, cli, config
         super().__init__(parent, "确认已发送")
 
     def body(self, frame):
@@ -250,7 +414,7 @@ class ConfirmSentDialog(simpledialog.Dialog):
                   wraplength=440, justify="left").pack(anchor="w", pady=5)
         self.enable_auto = tk.BooleanVar(master=self, value=False)
         ttk.Checkbutton(frame, text="从下一次起启用自动投递", variable=self.enable_auto).pack(anchor="w", pady=5)
-        ttk.Label(frame, text=auto_delivery_detail(self.cli), wraplength=440, justify="left").pack(anchor="w")
+        ttk.Label(frame, text=auto_delivery_detail(self.cli, self.config), wraplength=440, justify="left").pack(anchor="w")
 
     def buttonbox(self):
         actions = ttk.Frame(self)
@@ -294,48 +458,78 @@ def export_attachments(folder, files, source):
 
 
 class App:
-    def __init__(self, root, relay, web_host="0.0.0.0", web_port=8799):
+    def __init__(self, root, relay, web_host="0.0.0.0", web_port=8799, headless=False):
         self.root, self.relay = root, relay
-        self.dispatch = DoubaoDispatch(relay)
-        self.web = ChatGPTWeb(relay)
+        self.headless = headless
+        self.planners = runtime.planner_registry(relay)
+        self.executors = runtime.executor_registry(relay)
         self.workflow = self.task = None
         self.files = []
         self.history_items = []
+        self.setup_items = []
+        self.setup_signature = None
+        self.setup_windows = {}
+        self.setup_running = set()
         self.web_jobs = queue.Queue()
         self.web_trust = False
         self.server = None
         self.web_urls = {}
         self.web_host, self.web_port = web_host, web_port
         self.reading_history = set()
+        self.auto_reading = set()
+        self.auto_verifying = set()
+        self.auto_next = {}
+        self.auto_sending = set()
+        self.auto_chain_at = 0.0
+        self.auto_stop_at = 0.0
+        self.auto_fail = {}
+        self.auto_baseline = {}
+        self.cleanup_at = time.monotonic() + 3
         root.title("AI 协同中转")
-        root.geometry("1270x760")
-        root.minsize(1040, 630)
+        root.geometry("1480x860")
+        root.minsize(1280, 700)
         root.report_callback_exception = self.error
         root.protocol("WM_DELETE_WINDOW", self.close)
         ttk.Style(root).configure("Title.TLabel", font=("Microsoft YaHei UI", 12, "bold"))
-        columns = ttk.Panedwindow(root, orient="horizontal")
+        columns = tk.PanedWindow(root, orient="horizontal", sashwidth=5, bd=0, bg="#eef0f4")
         columns.pack(fill="both", expand=True, padx=12, pady=10)
         left, center, right = (ttk.Frame(columns, padding=8) for _ in range(3))
-        for frame, weight in ((left, 1), (center, 6), (right, 2)):
-            columns.add(frame, weight=weight)
+        left.configure(width=190)
+        right.configure(width=300)
+        columns.add(left, minsize=190, stretch="never")
+        columns.add(center, minsize=620, stretch="always")
+        columns.add(right, minsize=300, stretch="never")
         ttk.Label(left, text="工作流", style="Title.TLabel").pack(anchor="w")
         self.workflow_list = tk.Listbox(left, exportselection=False, width=19)
         self.workflow_list.pack(fill="both", expand=True, pady=8)
         self.workflow_list.bind("<<ListboxSelect>>", self.select_workflow)
-        button(left, "新建工作流", lambda: self.configure_workflow(False), fill="x")
-        button(left, "编辑工作流", lambda: self.configure_workflow(True), fill="x", pady=4)
-        button(left, "导出执行记录 ZIP", self.export, fill="x")
+        ttk.Label(left, text="立项中").pack(anchor="w", pady=(6, 0))
+        self.setup_list = tk.Listbox(left, exportselection=False, height=4, width=19)
+        self.setup_list.pack(fill="x", pady=(4, 6))
+        self.setup_list.bind("<<ListboxSelect>>", self.select_setup)
+        button(left, "用户故事立项", self.new_setup, fill="x")
+        button(left, "新建工作流", lambda: self.configure_workflow(False), fill="x", pady=4)
+        button(left, "编辑工作流", lambda: self.configure_workflow(True), fill="x")
+        button(left, "导出执行记录 ZIP", self.export, fill="x", pady=4)
 
         self.tabs = ttk.Notebook(center)
         self.tabs.pack(fill="both", expand=True)
+        board = tk.Frame(self.tabs, bg=BOARD_BG)
+        self.tabs.add(board, text="看板")
         transfer, history = ttk.Frame(self.tabs, padding=8), ttk.Frame(self.tabs, padding=8)
         self.tabs.add(transfer, text="中转")
+        self.board_tab, self.transfer_tab, self.history_tab = board, transfer, history
+        self.board_signature = None
+        self.build_board(board)
         self.latest = {}
-        for side, label in NAMES.items():
+        self.latest_tabs = {}
+        for side in ("planner", "executor"):
+            label = planner_name(self.workflow) if side == "planner" else executor_name(self.workflow)
             panel = ttk.Frame(self.tabs, padding=8)
             self.tabs.add(panel, text=f"{label} 原文")
             self.latest[side] = ScrolledText(panel, wrap="word", state="disabled")
             self.latest[side].pack(fill="both", expand=True)
+            self.latest_tabs[side] = panel
         self.tabs.add(history, text="执行记录")
         self.incoming_label = ttk.Label(transfer, text="粘贴完整回复")
         self.incoming_label.pack(anchor="w")
@@ -379,14 +573,22 @@ class App:
         ttk.Label(right, text="会话与任务", style="Title.TLabel").pack(anchor="w")
         self.binding = ttk.Label(right, wraplength=240, justify="left")
         self.binding.pack(fill="x", pady=8)
-        button(right, "打开绑定的 ChatGPT 会话", self.open_chatgpt, fill="x")
-        button(right, "登录专用 ChatGPT 浏览器", self.open_web_profile, fill="x")
-        button(right, "打开豆包", self.open_doubao, fill="x", pady=(0, 6))
+        self.modebar = ttk.Frame(right)
+        self.modebar.pack(fill="x", before=self.binding)
+        self.mode_auto_button = ttk.Button(self.modebar, text="自动", command=lambda: self.set_mode("auto"))
+        self.mode_auto_button.pack(side="left", expand=True, fill="x")
+        self.mode_manual_button = ttk.Button(self.modebar, text="手动", command=lambda: self.set_mode("manual"))
+        self.mode_manual_button.pack(side="left", expand=True, fill="x", padx=(6, 0))
+        self.open_chatgpt_button = button(right, "打开绑定的 ChatGPT 会话", self.open_chatgpt, fill="x")
+        self.open_profile_button = button(right, "登录专用 ChatGPT 浏览器", self.open_web_profile, fill="x")
+        self.open_doubao_button = button(right, "打开豆包", self.open_doubao, fill="x", pady=(0, 6))
         self.new_planner = button(right, "开始任务", lambda: self.start("planner"), fill="x")
         self.new_executor = button(right, "开始 豆包 → ChatGPT", lambda: self.start("executor"), fill="x")
         ttk.Separator(right).pack(fill="x", pady=8)
         self.status = ttk.Label(right, wraplength=240, justify="left")
         self.status.pack(fill="x", pady=(0, 7))
+        self.parallel = ttk.Label(right, wraplength=240, justify="left", foreground="#555555")
+        self.parallel.pack(fill="x", pady=(0, 6))
         self.copy_button = button(right, "核对目标并复制草稿", self.copy, fill="x")
         self.fill_button = button(right, "复制文本和附件到 ChatGPT", self.fill_chatgpt, fill="x")
         self.sent_button = button(right, "确认已发送", self.confirm_sent_or_enable_auto, fill="x")
@@ -399,8 +601,65 @@ class App:
         self.skip_button = button(right, "跳过本轮", lambda: self.control("skip"), fill="x")
         self.accept_button = button(right, "标记验收通过", lambda: self.control("accepted"), fill="x")
         self.stop_button = button(right, "停止本地任务", lambda: self.control("stopped"), fill="x")
+        self.primary = ttk.Frame(right)
+        self.primary.pack(fill="x", pady=4, before=self.copy_button)
+        self.attention_label = ttk.Label(right, wraplength=240, justify="left", foreground="#a33b00")
+        self.attention_label.pack(fill="x", pady=(2, 0), before=self.primary)
+        self.retry_button = tk.Button(self.primary, text="重试自动", command=self.retry_attention, relief="groove", bd=1)
+        self.step_button = tk.Button(self.primary, text="只这一步手动", command=self.step_manual, relief="groove", bd=1)
+        self.resumeauto_button = tk.Button(self.primary, text="恢复自动", command=self.resume_auto, relief="groove", bd=1)
+        self.supplement_button = tk.Button(self.primary, text="补充信息…", command=self.supplement_cli,
+                                            relief="groove", bd=1)
+        self.recover_button = tk.Button(self.primary, text="补收本轮结果", command=self.recover_cli,
+                                        relief="groove", bd=1)
+        self.reopen_button = tk.Button(self.primary, text="用这段回复重开审阅", command=self.reopen_click,
+                                       relief="groove", bd=1)
+        self.advanced = ttk.Frame(right)
+        self.more_open = False
+        stale = [self.new_planner, self.new_executor, self.copy_button, self.fill_button, self.sent_button,
+                 self.unsent_button, self.pause_button, self.resume_button, self.stop_button,
+                 self.partial_button, self.extend_button, self.manual_button, self.skip_button,
+                 self.accept_button, self.open_chatgpt_button, self.open_profile_button, self.open_doubao_button]
+        for control in stale:
+            control.destroy()
+        self.new_planner = tk.Button(self.primary, text="开始任务", command=lambda: self.start("planner"),
+                                     relief="groove", bd=1)
+        self.new_executor = tk.Button(self.primary, text="开始 豆包 → ChatGPT", command=lambda: self.start("executor"),
+                                      relief="groove", bd=1)
+        self.copy_button = tk.Button(self.primary, text="复制下一条", command=lambda: self.copy(manual=True),
+                                     relief="groove", bd=1)
+        self.fill_button = tk.Button(self.primary, text="复制文本和附件到 ChatGPT", command=self.fill_chatgpt,
+                                     relief="groove", bd=1)
+        self.sent_button = tk.Button(self.primary, text="确认已发送", command=self.confirm_sent_or_enable_auto,
+                                     relief="groove", bd=1)
+        self.unsent_button = tk.Button(self.primary, text="确认未发送", command=lambda: self.resolve(False),
+                                       relief="groove", bd=1)
+        self.pause_button = tk.Button(self.primary, text="暂停", command=lambda: self.control("pause"), relief="groove", bd=1)
+        self.resume_button = tk.Button(self.primary, text="继续", command=lambda: self.control("resume"), relief="groove", bd=1)
+        self.stop_button = tk.Button(self.primary, text="停止本地任务", command=lambda: self.control("stopped"),
+                                     relief="groove", bd=1)
+        self.partial_button = ttk.Button(self.advanced, text="登记部分发送并停止", command=self.record_partial)
+        self.extend_button = ttk.Button(self.advanced, text="延长时限", command=self.extend)
+        self.manual_button = ttk.Button(self.advanced, text="接管原文（不改模式）", command=lambda: self.control("manual"))
+        self.skip_button = ttk.Button(self.advanced, text="跳过本轮", command=lambda: self.control("skip"))
+        self.accept_button = ttk.Button(self.advanced, text="标记验收通过", command=lambda: self.control("accepted"))
+        self.open_chatgpt_button = ttk.Button(self.advanced, text="打开绑定的 ChatGPT 会话", command=self.open_chatgpt)
+        self.open_profile_button = ttk.Button(self.advanced, text="登录专用 ChatGPT 浏览器", command=self.open_web_profile)
+        self.open_doubao_button = ttk.Button(self.advanced, text="打开豆包", command=self.open_doubao)
+        self.primary_controls = [self.new_planner, self.new_executor, self.copy_button, self.fill_button,
+                                 self.sent_button, self.unsent_button, self.pause_button, self.resume_button,
+                                 self.supplement_button, self.recover_button, self.reopen_button,
+                                 self.resumeauto_button,
+                                 self.stop_button]
+        self.advanced_controls = [self.open_chatgpt_button, self.open_profile_button, self.open_doubao_button,
+                                  self.partial_button, self.extend_button, self.manual_button, self.skip_button,
+                                  self.accept_button]
+        for control in self.advanced_controls:
+            control.pack(fill="x", pady=1)
         self.notice = ttk.Label(right, wraplength=240, justify="left")
         self.notice.pack(fill="x", pady=(8, 0))
+        self.more_button = ttk.Button(right, text="更多操作 ▾", command=self.toggle_more)
+        self.more_button.pack(fill="x", pady=(4, 0), before=self.notice)
         ttk.Separator(right).pack(fill="x", pady=8)
         ttk.Label(right, text="网页端（手机/iPad 同屏操作）", style="Title.TLabel").pack(anchor="w")
         self.web_label = ttk.Label(right, wraplength=240, justify="left", foreground="#0b6b3a")
@@ -408,10 +667,13 @@ class App:
         self.web_button = button(right, "在浏览器打开网页端", self.open_web, fill="x")
         self.web_copy_button = button(right, "复制网页端地址", self.copy_web_url, fill="x")
         self.load_workflows()
+        if self.headless:
+            self.guard_dialogs()
         self.refresh()
         self.start_server()
         root.after(1000, self.tick)
         root.after(150, self.pump_web)
+        root.after(1200, self.resume_setups)
 
     def start_server(self):
         if self.web_port is None:
@@ -436,6 +698,12 @@ class App:
                      "Tailscale 没登录，登录并重启本工具后这里会显示外网地址")
         self.web_label.config(text="\n".join(lines))
 
+    def open_app_window(self):
+        """桌面端不再单独长一套界面：把同一个网页装进无地址栏的 Chrome 窗口。"""
+        if not self.server:
+            return
+        open_window(self.relay.directory / "ui-chrome", self.server.local_url)
+
     def web_state(self):
         task = self.task or {}
         state = task.get("state")
@@ -453,7 +721,8 @@ class App:
             "skip": self.skip_button, "accept": self.accept_button, "stop": self.stop_button,
             "save": self.save_button, "gather": self.gather_button,
             "planner": self.new_planner, "executor": self.new_executor,
-            "capture": self.capture_button,
+            "capture": self.capture_button, "supplement": self.supplement_button,
+            "recover": self.recover_button, "reopen": self.reopen_button,
         }
         labels = {key: widget.cget("text") for key, widget in widgets.items()}
         def clip(text, limit):
@@ -480,16 +749,51 @@ class App:
         buttons["sendcli"] = bool(state == "draft" and draft.get("target") == "executor"
                                   and draft.get("kind") == "work" and (config or {}).get("cli"))
         labels["send"] = "填入并自动发送"
-        labels["sendcli"] = "发送到豆包"
+        label = runtime.executor_label(runtime.executor_kind(config or {}))
+        labels["sendcli"] = f"发送到{label}"
+        labels["mode_auto"], labels["mode_manual"] = "自动", "手动"
+        labels["retry"], labels["stepmanual"], labels["resumeauto"] = "重试自动", "只这一步手动", "恢复自动"
+        buttons["retry"] = buttons["stepmanual"] = buttons["resumeauto"] = True
+        mode = run_mode(config)
+        attention = needs_human(task) if task else False
+        step_manual = bool(task.get("step_manual")) if task else False
+        others = [item for item in self.relay.active_tasks() if not task or item["id"] != task["id"]]
         return {
             "ok": True,
+            "parallel": [{"id": item["config"]["id"], "name": item["config"]["name"],
+                          "state": item["state"],
+                          "state_text": state_label(item["state"], item.get("config"))} for item in others],
             "workflows": [{"id": item["id"], "name": item["name"]} for item in self.workflows],
             "workflow": ({"id": self.workflow["id"], "name": self.workflow["name"],
-                          "mode": self.workflow.get("mode"), "chatgpt": self.workflow.get("chatgpt"),
-                          "doubao": self.workflow.get("doubao")} if self.workflow else None),
+                          "mode": self.workflow.get("mode"), "run_mode": run_mode(self.workflow),
+                          "chatgpt": self.workflow.get("chatgpt"),
+                          "doubao": self.workflow.get("doubao"),
+                          "executor_type": runtime.executor_kind(self.workflow),
+                          "planner_type": runtime.planner_kind(self.workflow),
+                          "planner_label": runtime.planner_short(runtime.planner_kind(self.workflow)),
+                          "executor_short": runtime.executor_short(
+                              runtime.executor_kind(self.workflow)),
+                          "cli": {key: (self.workflow.get("cli") or {}).get(key)
+                                  for key in ("project", "session", "model", "type", "auto")},
+                          "executor_label": runtime.executor_label(
+                              runtime.executor_kind(self.workflow))} if self.workflow else None),
+            "executors": [{"kind": item["kind"], "label": item["label"]}
+                          for item in runtime.available(runtime.EXECUTORS) if item.get("enabled")],
             "task": ({"id": task["id"], "round": task.get("round"), "state": state} if task else None),
-            "state": state, "state_text": "填充 ChatGPT 网页" if filling else STATES.get(state, "暂无任务"),
-            "binding": self.binding.cget("text"), "status": self.status.cget("text"),
+            "mode": mode, "attention": attention, "step_manual": step_manual,
+            "history_import": bool(task.get("history_import")),
+            "chatgpt_import": bool(task.get("chatgpt_import")),
+            "attention_reason": task.get("reason") if attention else "",
+            "deadline": self.relay.deadline(task) if task else {},
+            "controls": {"pause": bool(task and state not in {"paused", "accepted", "stopped"}),
+                         "resume": bool(task and state == "paused"),
+                         "extend": bool(task and state not in {"accepted", "stopped"})},
+            "state": state,
+            "state_text": self.web_challenge(task) or (
+                f"{planner_name(config)} 在等你回一句话"
+                if state == "paused" and "请求用户决策"
+                in ((task.get("reason") or "") or (task.get("attention_reason") or ""))
+                else state_label(state, config, filling=filling)),            "binding": self.binding.cget("text"), "status": self.status.cget("text"),
             "notice": self.notice.cget("text"),
             "config": ({"chatgpt": config.get("chatgpt"), "doubao": config.get("doubao")} if config else None),
             "draft": {"target": draft.get("target"), "kind": draft.get("kind"),
@@ -498,8 +802,22 @@ class App:
             "incoming": {"text": self.incoming.get("1.0", "end-1c"),
                          "enabled": str(self.incoming.cget("state")) == "normal"},
             "buttons": buttons,
+            "repairs": self.web_repairs(task),
             "labels": labels, "history": history, "latest": latest,
+            "board": self.web_board(), "setups": self.web_setups(),
         }
+
+    def web_challenge(self, task):
+        """网页停在人机验证时，界面要直接说清“去点一下”，而不是一句“发送失败”。"""
+        if not task or task.get("state") != "web_running":
+            return ""
+        try:
+            flag = self.relay.web_logs(task) / "challenge.json"
+            if flag.is_file() and time.time() - flag.stat().st_mtime < 600:
+                return "网页在等你点一下真人验证 · 窗口已提到最前，点完这边自己接着发"
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return ""
 
     def web_file(self, sha, name):
         if not re.fullmatch(r"[0-9a-f]{64}", sha or ""):
@@ -519,28 +837,114 @@ class App:
         self.root.clipboard_append((self.web_urls or {}).get("tail") or self.server.url)
 
     def pump_web(self):
+        """网页端命令队列：这个循环一旦断掉，界面上所有按钮都会变成“点了没反应”。
+
+        所以每个动作、每次状态拼接都必须各自兜住异常，且无论如何都要把下一拍排上。
+        """
+        self.web_pump_at = time.time()
         while True:
             try:
-                job = self.web_jobs.get_nowait()
-            except queue.Empty:
+                try:
+                    job = self.web_jobs.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    with self.trusted():
+                        result = self.execute(job["cmd"], job["payload"])
+                    if job["cmd"] == "logs":
+                        # 日志页只差最新几行，别为了它把整页状态重新拼一遍。
+                        job["result"] = {"ok": True, "data": result}
+                    else:
+                        job["result"] = {"ok": True, "data": result, "state": self.safe_state()}
+                        self.web_snapshot = job["result"]
+                except Exception as error:
+                    job["result"] = {"ok": False, "error": str(error) or error.__class__.__name__,
+                                     "state": self.safe_state()}
+                finally:
+                    job["event"].set()
+            except Exception:
+                # 连取队列都可能失败：绝不能让循环停在这里。
                 break
-            try:
-                with self.trusted():
-                    result = self.execute(job["cmd"], job["payload"])
-                job["result"] = {"ok": True, "data": result, "state": self.web_state()}
-            except Exception as error:
-                job["result"] = {"ok": False, "error": str(error) or error.__class__.__name__,
-                                 "state": self.web_state()}
-            finally:
-                job["event"].set()
-        self.root.after(150, self.pump_web)
+        try:
+            self.web_pump_at = time.time()
+            self.root.after(150, self.pump_web)
+        except Exception:
+            pass
 
-    def command(self, cmd, payload):
+    def safe_state(self):
+        """拼状态本身也可能抛（任务数据半更新、某个字段突然没了）；不能因此让命令队列停摆。"""
+        try:
+            return self.web_state()
+        except Exception as error:
+            import traceback
+            self.debug_note("safe_state fallback: " + " | ".join(
+                line.strip() for line in traceback.format_exc().strip().splitlines()[-4:]))
+            return {"state_text": "界面暂时读不到状态，稍后自动刷新", "status": "busy",
+                    "buttons": [], "repairs": [], "workflows": [], "parallel": [], "history": []}
+
+    def revive_pump(self):
+        """队列一拍没跑，界面就整片失灵。每次收到网页请求都顺手体检一次。"""
+        if time.time() - float(getattr(self, "web_pump_at", 0) or 0) < 3:
+            return
+        try:
+            self.root.after(0, self.pump_web)
+        except Exception:
+            pass
+
+    def read_logs(self, payload):
+        """日志是只读查询，直接在这个线程里查，别再排进那个可能正忙的队列。"""
+        connection = None
+        try:
+            connection = sqlite3.connect(self.relay.directory / "relay.sqlite3", timeout=3)
+            connection.row_factory = sqlite3.Row
+            return self.relay.log_lines(payload.get("since") or 0, payload.get("limit") or 200,
+                                        connection=connection)
+        except Exception as error:
+            return {"lines": [], "cursor": payload.get("since") or 0,
+                    "error": str(error) or "日志暂时读不到"}
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def publish_state(self):
+        """把当前状态留成快照，供网页端随时秒读。
+
+        以前 /state 每次都要排队让桌面线程现算，一旦线程在投递就退回一份空壳，
+        整页会瞬间变成“暂无工作流”，模式按钮也停在旧值——看起来就是“点了没反应”。
+        """
+        self.web_state_at = time.time()
+        self.web_snapshot = {"ok": True, "state": self.safe_state()}
+
+    def quick_state(self, wait=2.0):
+        """网页端读状态：直接给最近一份快照，绝不为了算状态把人晾在那儿。"""
+        snapshot = getattr(self, "web_snapshot", None)
+        if snapshot and time.time() - float(getattr(self, "web_state_at", 0) or 0) <= 4:
+            return snapshot
+        job = {"cmd": "state", "payload": {}, "event": threading.Event(), "result": None}
+        self.web_jobs.put(job)
+        if job["event"].wait(wait) and job.get("result"):
+            return job["result"]
+        return snapshot or {"ok": True, "state": {
+            "state_text": "正在启动，稍等一下会自动刷新", "status": "busy", "buttons": [],
+            "repairs": [], "workflows": [], "parallel": [], "history": []}}
+
+    def command(self, cmd, payload, wait=8):
+        """网页端下命令：最多等几秒就回话。
+
+        桌面线程正在投递 / 读回复时一投就是几分钟，以前这里硬等 45 秒再报超时，
+        用户看到的就是“点了没反应、整页卡死”。现在先回“已收到”，结果靠轮询拿。
+        """
+        self.revive_pump()
+        if cmd == "logs":
+            return {"ok": True, "data": self.read_logs(payload or {})}
         job = {"cmd": cmd, "payload": payload or {}, "event": threading.Event(), "result": None}
         self.web_jobs.put(job)
-        if not job["event"].wait(45):
-            raise TimeoutError("桌面端 45 秒没有响应，可能被弹窗挡住或正在忙。")
-        return job["result"]
+        if job["event"].wait(wait):
+            return job["result"]
+        state = (getattr(self, "web_snapshot", None) or {}).get("state") or {
+            "state_text": "正在处理，页面会自动刷新", "status": "busy", "buttons": [],
+            "repairs": [], "workflows": [], "parallel": [], "history": []}
+        return {"ok": True, "queued": True, "state": state}
 
     @contextmanager
     def trusted(self):
@@ -551,17 +955,142 @@ class App:
         finally:
             self.web_trust = previous
 
+    def say(self, text):
+        """界面上留一句话就够，别用模态框把主循环占住。"""
+        try:
+            self.notice.configure(text=str(text)[:200])
+        except Exception:
+            pass
+
+    def guard_dialogs(self):
+        """网页端不弹模态框：一弹就把主循环占死，整个网页跟着僵住，按钮点了没反应。
+
+        提示改成界面上的一行字；确认类对话框在网页端一律视为“用户已经点过按钮”。
+        """
+        app = self
+
+        class Quiet:
+            def __getattr__(self, name):
+                def show(title="", message="", *args, **kwargs):
+                    app.say(f"{title}：{message}" if message else str(title))
+                    return True if name.startswith("ask") else "ok"
+                return show
+
+        globals()["messagebox"] = Quiet()
+
     def ask(self, title, message):
         if self.web_trust:
             return True
         return messagebox.askyesno(title, message, parent=self.root)
 
+    def web_repairs(self, task):
+        """兜底动作清单：异常时用户自己就能收拾，不用等人开脚本。"""
+        items = []
+        try:
+            items.extend(self.relay.repairs(task))
+        except (ValueError, KeyError):
+            pass
+        items.append({"key": "open_verify", "label": "打开窗口 · 我去过验证",
+                      "hint": "页面停在人机验证时点这个：会话摆到最前，点完这边自动复用，不用重开"})
+        browser = self.planners.get((task or {}).get("config") or self.workflow) if (task or self.workflow) else None
+        if browser is not None and hasattr(browser, "verify_state"):
+            state = browser.verify_state()
+            if state.get("open"):
+                items.append({"key": "finish_verify",
+                              "label": "验证已通过 · 关窗并重发" if state.get("usable") else "验证还没过 · 关窗重来",
+                              "hint": "这个窗口占着浏览器 profile，不关掉就没法投递；关掉之后 cookie 落盘，后面不用再验"})
+        try:
+            report = self.relay.last_report(task) if task else ""
+        except (ValueError, KeyError):
+            report = ""
+        if task and task.get("state") in {"stopped", "failed"} and report.strip():
+            items.append({"key": "resend", "label": "重发这一轮",
+                          "hint": "投递被验证挡掉、任务收了口：把这轮原报告重新排进投递，不重跑执行"})
+        items.append({"key": "clean_browser", "label": f"清理专用 {planner_name((task or {}).get('config'))} 浏览器",
+                      "hint": "投递报 page closed，或提示“浏览器正在使用”时点这个"})
+        return items
+
+    def repair(self, key):
+        if key == "finish_verify":
+            config = (self.task or {}).get("config") or self.workflow
+            browser = self.planners.get(config) if config else None
+            if browser is None or not hasattr(browser, "finish_verify"):
+                raise ValueError(f"当前工作流还没绑定 {planner_name((self.task or {}).get('config') or self.workflow)} 网页端")
+            state = browser.finish_verify()
+            if not state.get("usable"):
+                self.notice.configure(text="窗口已关，但验证看起来没过：再点「打开窗口 · 我去过验证」重来一次")
+                self.refresh()
+                return
+            # 验证过了：把这轮没送出去的报告直接重新排进投递，不让人再点第二次。
+            task = self.actual_task()
+            report = self.relay.last_report(task) if task else ""
+            if task and task.get("state") in {"stopped", "failed"} and report.strip():
+                self.task = self.relay.reopen(task, report)
+                self.notice.configure(text="验证已过，这一轮已重新排进投递")
+            else:
+                self.notice.configure(text="验证已过，接着往下跑")
+            self.refresh()
+            return
+        if key == "resend":
+            task = self.actual_task()
+            report = self.relay.last_report(task) if task else ""
+            if not report.strip():
+                raise ValueError("这一轮没有可重发的执行报告")
+            self.task = self.relay.reopen(task, report)
+            self.notice.configure(text="这一轮已重新排进投递，验证过了就会自己发出去")
+            self.refresh()
+            return
+        if key == "open_verify":
+            config = (self.task or {}).get("config") or self.workflow
+            browser = self.planners.get(config) if config else None
+            if browser is None or not hasattr(browser, "open_window"):
+                raise ValueError(f"当前工作流还没绑定 {planner_name((self.task or {}).get('config') or self.workflow)} 网页端")
+            browser.open_window(config)
+            self.notice.configure(text="专用窗口已打开：过完验证后不用关，我这边会自动接着发")
+            self.refresh()
+            return
+        if key == "clean_browser":
+            config = (self.task or {}).get("config") or self.workflow
+            browser = self.planners.get(config) if config else None
+            if browser is None or not hasattr(browser, "sweep"):
+                raise ValueError(f"当前工作流还没绑定 {planner_name((self.task or {}).get('config') or self.workflow)} 网页端")
+            browser.sweep()
+            self.notice.configure(text="已清理专用浏览器残留进程")
+            self.refresh()
+            return
+        task = self.actual_task()
+        if not task:
+            raise ValueError("当前没有正在进行的任务")
+        self.task = self.relay.apply_repair(task, key)
+        self.refresh()
+
     def execute(self, cmd, payload):
         if cmd == "state":
             return None
         self.sync_task()
+        if cmd == "logs":
+            return self.relay.log_lines(payload.get("since") or 0, payload.get("limit") or 200)
         if cmd == "select":
             return self.web_select(payload.get("id"))
+        if cmd == "mode":
+            self.set_mode(str(payload.get("mode")))
+            return None
+        if cmd == "retry":
+            self.retry_attention()
+            return None
+        if cmd == "stepmanual":
+            self.step_manual()
+            return None
+        if cmd == "resumeauto":
+            self.resume_auto()
+            return None
+        if cmd == "intervene":
+            task = self.actual_task()
+            if not task:
+                raise ValueError("当前没有正在进行的任务")
+            self.task = self.relay.intervene(task, payload.get("text", ""))
+            self.refresh()
+            return None
         if cmd == "draft":
             return self.web_draft(payload.get("text", ""))
         if cmd == "upload":
@@ -571,7 +1100,7 @@ class App:
         if cmd == "capture":
             return self.web_capture(payload.get("text", ""))
         if cmd == "copy":
-            self.copy()
+            self.copy(manual=bool(payload.get("manual", False)))
             return None
         if cmd == "fill":
             self.fill_chatgpt()
@@ -582,9 +1111,23 @@ class App:
         if cmd == "sendcli":
             self.web_send_cli()
             return None
+        if cmd == "supplement":
+            self.submit_supplement(str(payload.get("text") or ""))
+            return None
+        if cmd == "recover":
+            self.recover_cli()
+            return None
+        if cmd == "reopen":
+            self.reopen_review(str(payload.get("text") or ""))
+            return None
+        if cmd == "repair":
+            self.repair(str(payload.get("key") or ""))
+            return None
         if cmd == "enablecli":
             self.web_enable_cli()
             return None
+        if cmd == "workflow_bind":
+            return self.web_bind_workflow(payload)
         if cmd == "resolve":
             self.resolve(bool(payload.get("sent")), enable_auto=bool(payload.get("enable_auto", False)))
             return None
@@ -597,6 +1140,9 @@ class App:
         if cmd == "extend":
             self.extend(int(payload.get("minutes") or 0) or None)
             return None
+        if cmd == "extendresume":
+            self.extend_resume(int(payload.get("minutes") or 0) or 30)
+            return None
         if cmd == "start":
             self.start(str(payload.get("source")), goal=payload.get("goal"))
             return None
@@ -608,7 +1154,144 @@ class App:
             return None
         if cmd == "export":
             return self.web_export()
+        if cmd == "board":
+            return self.web_board()
+        if cmd == "item":
+            if payload.get("archive") is not None:
+                self.relay.archive_item(str(payload.get("id") or ""), bool(payload["archive"]))
+                self.refresh()
+                return None
+            if payload.get("archive_done"):
+                count = self.relay.archive_done(None)
+                self.refresh()
+                return count
+            outcome = self.board_action(str(payload.get("id") or ""), payload.get("status"),
+                                        bool(payload.get("unblock")))
+            if isinstance(outcome, dict):
+                self.refresh()
+                return outcome
+            if outcome:
+                raise ValueError(outcome)
+            return None
+        if cmd == "setup_new":
+            return self.web_new_setup(payload)
+        if cmd == "setup_continue":
+            self.run_setup(str(payload.get("id") or ""))
+            return None
+        if cmd == "setup_answer":
+            return self.web_answer_setup(str(payload.get("id") or ""),
+                                         payload.get("answers") or {})
         raise ValueError(f"网页端不认识这个操作：{cmd}")
+
+    def web_board(self):
+        try:
+            return self.relay.board(None)
+        except (ValueError, sqlite3.Error):
+            return None
+
+    def web_setups(self):
+        rows = []
+        for item in getattr(self, "setup_items", []) or []:
+            rows.append({
+                "id": item["id"], "name": item.get("name", ""), "state": item.get("state", ""),
+                "label": provisioning.STAGES.get(item.get("state"), item.get("state", "")),
+                "error": item.get("error") or "", "wait_reason": item.get("wait_reason") or "",
+                "questions": [q for q in item.get("questions") or []],
+                "blocking": item.get("blocking") or [],
+                "story": (item.get("story") or {}).get("summary", ""),
+                "has_design": bool(item.get("design")),
+                "workflow_id": item.get("workflow_id") or "",
+                "running": item["id"] in getattr(self, "setup_running", set()),
+            })
+        return rows
+
+    def web_new_setup(self, payload):
+        result = provisioning.create(self.relay.directory, str(payload.get("name") or "").strip(),
+                                     str(payload.get("goal") or "").strip(),
+                                     str(payload.get("project") or "").strip())
+        self.refresh_setups(force=True)
+        self.run_setup(result)
+        return result
+
+    def web_answer_setup(self, setup_id, answers):
+        setup = self.relay.get_setup(setup_id)
+        if setup["state"] != "story_answer":
+            raise ValueError("当前立项没有等你回答的阻塞问题")
+        cleaned = {str(key): str(value or "").strip() for key, value in answers.items()}
+        if not cleaned or not any(cleaned.values()):
+            raise ValueError("至少回答一个问题")
+        self.setup_running = getattr(self, "setup_running", set())
+        if setup_id in self.setup_running:
+            raise ValueError("立项正在运行，等这一轮结束再回答")
+        self.setup_running.add(setup_id)
+
+        def work():
+            output, runner = None, None
+            try:
+                runner = provisioning.Provisioner(self.relay.directory, setup_id)
+                output = runner.answer(cleaned)
+                if output.get("state") == "design_running":
+                    output = runner.run()
+            except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+                output = (runner._fail(str(error)) if runner
+                          else {"id": setup_id, "state": "failed", "error": str(error)})
+            finally:
+                if runner:
+                    try:
+                        runner.close()
+                    except sqlite3.Error:
+                        pass
+                self.root.after(0, lambda: self.setup_done(setup_id, output))
+
+        threading.Thread(target=work, daemon=True).start()
+        return None
+
+    def set_mode(self, mode):
+        if mode not in {"auto", "manual"}:
+            raise ValueError("运行模式只能是自动或手动")
+        if not self.workflow:
+            raise ValueError("先选一个工作流")
+        task = self.actual_task() if self.task and self.task.get("state") not in TERMINAL else None
+        result = self.relay.set_run_mode(task, self.workflow, mode)
+        if task and result.get("manual_attention"):
+            result = self.relay.clear_attention(result, mode=mode, step_manual=False)
+        self.workflow = next(item for item in self.relay.workflows()
+                             if item["id"] == self.workflow["id"])
+        self.task = result if task else None
+        self.refresh()
+
+    def retry_attention(self):
+        task = self.actual_task()
+        if task.get("state") == "paused":
+            # 暂停的任务点“重试自动”就是继续跑；clear_attention 不会把它从暂停里拉出来。
+            self.task = self.relay.control(task, "resume")
+            self.refresh()
+            return
+        if not task.get("manual_attention"):
+            raise ValueError("当前任务不需要人工处理")
+        self.auto_fail[task["id"]] = 0
+        self.auto_next[task["id"]] = 0
+        self.task = self.relay.clear_attention(task, mode="auto", step_manual=False)
+        self.refresh()
+
+    def step_manual(self):
+        task = self.actual_task()
+        if task.get("state") == "paused":
+            # 暂停时“只这一步手动”= 用人工模式接着做这一步。
+            self.task = self.relay.control(task, "manual")
+            self.refresh()
+            return
+        if not task.get("manual_attention"):
+            raise ValueError("当前任务不需要人工处理")
+        self.task = self.relay.clear_attention(task, step_manual=True)
+        self.refresh()
+
+    def resume_auto(self):
+        task = self.actual_task()
+        self.auto_fail[task["id"]] = 0
+        self.auto_next[task["id"]] = 0
+        self.task = self.relay.clear_attention(task, mode="auto", step_manual=False)
+        self.refresh()
 
     def web_select(self, identifier):
         self.workflows = self.relay.workflows()
@@ -638,10 +1321,10 @@ class App:
             raise ValueError("只有「草稿待确认」时才能直接发送")
         draft = task["draft"]
         if draft["target"] != "planner":
-            raise ValueError("当前草稿不是发给 ChatGPT 的")
+            raise ValueError(f"当前草稿不是发给 {planner_name((self.task or {}).get('config') or self.workflow)} 的")
         if not (draft.get("text") or "").strip() and not draft.get("files"):
             raise ValueError("草稿是空的")
-        self.web.send(self.save_draft(refresh=False), force=True)
+        self.planner_for(task["config"]).send(self.save_draft(refresh=False), force=True)
         self.refresh()
 
     def web_send_cli(self):
@@ -650,21 +1333,45 @@ class App:
             raise ValueError("只有「草稿待确认」时才能发送")
         draft = task["draft"]
         if draft["target"] != "executor":
-            raise ValueError("当前草稿不是发给豆包的")
+            raise ValueError(f"当前草稿不是发给{executor_name((self.task or {}).get('config') or self.workflow)}的")
         if draft["kind"] != "work":
-            raise ValueError("这条草稿不是执行任务，不能交给豆包 CLI")
+            raise ValueError(f"这条草稿不是执行任务，不能交给{executor_name((self.task or {}).get('config') or self.workflow)}")
         cli = task["config"].get("cli")
         if not cli:
-            raise ValueError("此工作流没有配置豆包 CLI，不能从网页直接发送")
+            raise ValueError(f"此工作流没有配置{executor_name((self.task or {}).get('config') or self.workflow)}，不能从网页直接发送")
         if task.get("cli_disabled"):
             self.task = self.relay.enable_cli(task)
-        self.dispatch.dispatch(self.save_draft(refresh=False))
+        self.executor_for(task["config"]).dispatch(self.save_draft(refresh=False))
         self.refresh()
 
     def web_enable_cli(self):
         task = self.actual_task()
         self.relay.enable_cli(task)
         self.refresh()
+
+    def web_bind_workflow(self, payload):
+        """网页端「执行端设置」：换执行端只重建 CLI 绑定，不动轮次与投递方式。"""
+        identifier = str(payload.get("id") or "")
+        workflow = self.workflow
+        if identifier:
+            workflow = next((item for item in self.relay.workflows()
+                             if item["id"] == identifier), None)
+        if not workflow:
+            raise ValueError("先选择一个工作流")
+        enabled = {item["kind"] for item in runtime.available(runtime.EXECUTORS) if item.get("enabled")}
+        kind = str(payload.get("executor_type") or "").strip()
+        if kind not in enabled:
+            raise ValueError("这个执行端还没有接入")
+        old = workflow.get("cli") or {}
+        session = str(payload.get("session") or "").strip()
+        if old.get("type") and old.get("type") != kind and session == str(old.get("session") or ""):
+            session = ""  # 换了厂商，旧会话 ID 不能沿用
+        self.relay.bind_executor(workflow["id"], kind,
+                                 project=str(payload.get("project") or old.get("project") or ""),
+                                 session=session, model=payload.get("model"))
+        self.load_workflows(workflow["id"])
+        self.refresh()
+        return {"id": workflow["id"], "executor": kind}
 
     def web_export(self):
         if not self.workflow:
@@ -758,8 +1465,571 @@ class App:
         if dialog.result:
             self.load_workflows(dialog.result)
 
+    def new_setup(self):
+        initial = (self.workflow.get("roots") or [""])[0] if self.workflow else ""
+        dialog = ProvisionDialog(self.root, initial)
+        if not dialog.result:
+            return
+        try:
+            setup_id = provisioning.create(self.relay.directory, **dialog.result)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("无法立项", str(error), parent=self.root)
+            return
+        self.refresh_setups(force=True)
+        self.run_setup(setup_id)
+
+    def resume_setups(self):
+        """应用重启后接回被中断的立项；已有 CLI 锁时只提示，不重复开。"""
+        try:
+            rows = self.relay.setups()
+        except sqlite3.Error:
+            return
+        for item in rows:
+            if item.get("state") not in {"story_running", "design_running",
+                                         "story_wait", "design_wait"}:
+                continue
+            if item["id"] in getattr(self, "setup_running", set()):
+                continue
+            self.notice.configure(text=f"接回立项：{item.get('name', '')}")
+            self.run_setup(item["id"])
+
+    def setup_retries(self):
+        if not hasattr(self, "_setup_retry"):
+            self._setup_retry = {}
+        return self._setup_retry
+
+    def schedule_setup_retry(self, setup_id):
+        """浏览器/会话被别的任务占用时，自动隔一会儿再试，不需要用户点。"""
+        waits = self.setup_retries()
+        count = waits.get(setup_id, 0) + 1
+        if count > 60:
+            waits[setup_id] = 0
+            self.notice.configure(text="立项等待太久，已暂停自动重试；空闲后点「继续 / 自动推进」")
+            return
+        waits[setup_id] = count
+        delay = min(15000 + count * 2000, 45000)
+        self.root.after(delay, lambda: self.run_setup(setup_id))
+
+    def refresh_setups(self, force=False):
+        try:
+            rows = self.relay.setups()
+        except sqlite3.Error:
+            return
+        signature = digest(json.dumps([(item["id"], item["name"], item["state"], item["revision"])
+                                       for item in rows], ensure_ascii=False))
+        if not force and signature == self.setup_signature:
+            for item in rows:
+                self.update_setup_window(item)
+            return
+        self.setup_signature, self.setup_items = signature, rows
+        self.setup_loading = True
+        self.setup_list.delete(0, "end")
+        for item in rows:
+            self.setup_list.insert("end", f"{provisioning.STAGES.get(item['state'], item['state'])} · {item['name']}")
+        self.setup_loading = False
+        for item in rows:
+            self.update_setup_window(item)
+
+    def select_setup(self, event=None):
+        if getattr(self, "setup_loading", False):
+            return
+        indexes = self.setup_list.curselection()
+        if not indexes:
+            return
+        self.show_setup(self.setup_items[indexes[0]]["id"])
+
+    def show_setup(self, setup_id):
+        window = self.setup_windows.get(setup_id)
+        if window is not None and window.winfo_exists():
+            window.lift()
+            window.focus_force()
+            return
+        setup = self.relay.get_setup(setup_id)
+        window = tk.Toplevel(self.root)
+        window.title(f"立项 · {setup['name']}")
+        window.geometry("760x560")
+        window.transient(self.root)
+        body = ScrolledText(window, wrap="word", state="disabled", padx=12, pady=10)
+        body.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        window._body = body
+        bar = ttk.Frame(window)
+        bar.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(bar, text="继续 / 自动推进", command=lambda: self.run_setup(setup_id)).pack(side="left")
+        ttk.Button(bar, text="回答阻塞问题", command=lambda: self.answer_setup(setup_id)).pack(side="left", padx=6)
+        ttk.Button(bar, text="打开立项目录", command=lambda: self.open_setup_dir(setup_id)).pack(side="left")
+        ttk.Button(bar, text="关闭", command=window.destroy).pack(side="right")
+        self.setup_windows[setup_id] = window
+        self.update_setup_window(setup)
+
+    def update_setup_window(self, setup):
+        window = self.setup_windows.get(setup["id"])
+        if window is None or not window.winfo_exists():
+            return
+        body = getattr(window, "_body", None)
+        if body is None:
+            return
+        questions = setup.get("questions") or []
+        lines = [
+            f"立项：{setup['name']}", f"状态：{provisioning.STAGES.get(setup['state'], setup['state'])}",
+            f"项目：{setup.get('project', '')}", f"用户诉求：{setup.get('goal', '')}",
+            f"豆包会话：{(setup.get('doubao') or {}).get('session', '未创建')}",
+            f"ChatGPT 会话：{(setup.get('chatgpt') or {}).get('url', '未创建')}",
+            f"故事：{(setup.get('story') or {}).get('path', '未生成')}",
+            f"设计：{(setup.get('design') or {}).get('path', '未生成')}",
+            f"工作流：{setup.get('workflow_id') or '未创建'}",
+        ]
+        if setup.get("blocking"):
+            lines += ["", "阻塞故事：" + "、".join(setup["blocking"])]
+        if questions:
+            lines += ["", "待回答问题："] + [
+                f"{item['id']} · {'[BLOCKING]' if item['blocking'] else '[NONBLOCKING]'} {item['text']}"
+                for item in questions]
+        if setup.get("error"):
+            lines += ["", f"失败原因：{setup['error']}"]
+        if (setup.get("design") or {}).get("warning"):
+            lines += ["", f"设计警告：{setup['design']['warning']}"]
+        if setup.get("state") in {"story_wait", "design_wait"}:
+            lines += ["", "正在等另一边（豆包会话或 ChatGPT 浏览器）空闲",
+                      "已经自动排队重试，空闲后会自己往下走，不用手动点。"]
+        elif setup.get("state") in {"story_running", "design_running"}:
+            lines += ["", "后台正在跑，完成后这个窗口会自动更新。"]
+        elif setup.get("state") in {"story_answer", "story_ready", "design_ready", "failed"}:
+            lines += ["", "点「继续 / 自动推进」进入下一阶段。"]
+        body.configure(state="normal")
+        body.delete("1.0", "end")
+        body.insert("1.0", "\n".join(lines))
+        body.configure(state="disabled")
+
+    def open_setup_dir(self, setup_id):
+        folder = self.relay.setup_dir(setup_id)
+        os.startfile(str(folder))
+
+    def run_setup(self, setup_id):
+        self.setup_running = getattr(self, "setup_running", set())
+        if setup_id in self.setup_running:
+            self.notice.configure(text="立项正在运行，完成后会自动刷新")
+            return
+        self.setup_running.add(setup_id)
+
+        def work():
+            output = None
+            runner = None
+            try:
+                runner = provisioning.Provisioner(self.relay.directory, setup_id)
+                current = runner.relay.get_setup(setup_id)
+                if current["state"] in {"failed", "story_ready", "design_ready",
+                                        "story_wait", "design_wait"}:
+                    runner.retry()
+                output = runner.run()
+            except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+                output = {"id": setup_id, "state": "failed", "error": str(error)}
+            finally:
+                if runner:
+                    try:
+                        runner.close()
+                    except sqlite3.Error:
+                        pass
+                self.root.after(0, lambda: self.setup_done(setup_id, output))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def setup_done(self, setup_id, result):
+        self.setup_running.discard(setup_id)
+        self.refresh_setups(force=True)
+        state = (result or {}).get("state")
+        if state == "ready":
+            self.setup_retries().pop(setup_id, None)
+            self.load_workflows(result.get("workflow_id"))
+            self.tabs.select(self.board_tab)
+            self.notice.configure(text=f"立项完成：{result.get('name', '')}")
+        elif state == "story_answer":
+            self.setup_retries().pop(setup_id, None)
+            self.notice.configure(text=f"{executor_name(self.config)}提了新问题，点「回答阻塞问题」后自动继续")
+        elif state in {"story_wait", "design_wait"}:
+            self.notice.configure(text="等另一边空闲，稍后自动重试…")
+            self.show_setup(setup_id)
+            self.schedule_setup_retry(setup_id)
+        elif state in {"story_running", "design_running"}:
+            self.notice.configure(text="后台还在跑，完成会自动刷新")
+            self.show_setup(setup_id)
+        elif state == "failed":
+            self.setup_retries().pop(setup_id, None)
+            self.notice.configure(text=f"立项失败：{(result or {}).get('error', '')[:60]}")
+            self.show_setup(setup_id)
+
+    def answer_setup(self, setup_id):
+        setup = self.relay.get_setup(setup_id)
+        questions = [item for item in setup.get("questions") or [] if item.get("blocking")]
+        if setup["state"] != "story_answer" or not questions:
+            messagebox.showinfo("没有待回答问题", "当前立项没有需要回答的阻塞问题。", parent=self.root)
+            return
+        answers = {}
+        for item in questions:
+            value = simpledialog.askstring(setup["name"], item["text"], parent=self.root)
+            if value is None:
+                return
+            answers[item["id"]] = value.strip()
+        self.setup_running = getattr(self, "setup_running", set())
+        if setup_id in self.setup_running:
+            self.notice.configure(text="立项正在运行，完成后会自动刷新")
+            return
+        self.setup_running.add(setup_id)
+
+        def work():
+            output = None
+            runner = None
+            try:
+                runner = provisioning.Provisioner(self.relay.directory, setup_id)
+                output = runner.answer(answers)
+                if output.get("state") == "design_running":
+                    output = runner.run()
+            except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+                output = runner._fail(str(error)) if runner else {"id": setup_id, "state": "failed", "error": str(error)}
+            finally:
+                if runner:
+                    try:
+                        runner.close()
+                    except sqlite3.Error:
+                        pass
+                self.root.after(0, lambda: self.setup_done(setup_id, output))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def build_board(self, parent):
+        head = tk.Frame(parent, bg="#ffffff", padx=16, pady=11)
+        head.pack(fill="x")
+        left = tk.Frame(head, bg="#ffffff")
+        left.pack(side="left", fill="x", expand=True)
+        self.board_title = tk.Label(left, text="工作看板", bg="#ffffff", fg="#171d29",
+                                    font=("Microsoft YaHei UI", 16, "bold"), anchor="w")
+        self.board_title.pack(anchor="w")
+        self.board_sub = tk.Label(left, text="", bg="#ffffff", fg="#8a93a3",
+                                  font=("Microsoft YaHei UI", 9), anchor="w")
+        self.board_sub.pack(anchor="w", pady=(3, 0))
+        self.board_stats = tk.Label(head, text="", bg="#ffffff", fg="#596273",
+                                    font=("Microsoft YaHei UI", 9, "bold"), anchor="e")
+        self.board_stats.pack(side="right", padx=(12, 0))
+        self.board_new = tk.Button(head, text="+ 新建故事", command=self.add_story,
+                                   bg="#e8f6ef", fg="#247454", relief="flat", bd=0,
+                                   padx=10, pady=4, cursor="hand2", state="disabled",
+                                   font=("Microsoft YaHei UI", 8, "bold"))
+        self.board_new.pack(side="right", padx=(10, 0))
+
+        self.board_body = tk.Frame(parent, bg=BOARD_BG, padx=6, pady=8)
+        self.board_body.pack(fill="both", expand=True)
+        for index in range(6):
+            self.board_body.columnconfigure(index, weight=1, uniform="board")
+        self.board_body.rowconfigure(0, weight=1)
+
+    def refresh_board(self):
+        if not hasattr(self, "board_body"):
+            return
+        if hasattr(self, "board_new"):
+            self.board_new.configure(state="normal" if self.workflow else "disabled")
+        try:
+            board = self.relay.board(None)
+            signature = digest(json.dumps(board, ensure_ascii=False, sort_keys=True, default=str))
+        except (ValueError, sqlite3.Error):
+            board, signature = None, "empty"
+        if signature == self.board_signature:
+            return
+        self.board_signature = signature
+        if not board:
+            self.board_title.config(text="工作看板")
+            self.board_sub.config(text="还没有工作流。先新建一个工作流，卡片会出现在需求池。")
+            self.board_stats.config(text="")
+            for child in self.board_body.winfo_children():
+                child.destroy()
+            tk.Label(self.board_body, text="还没有工作流", bg=BOARD_BG, fg="#8a93a3",
+                     font=("Microsoft YaHei UI", 12)).grid(row=0, column=0, columnspan=6, pady=80)
+            return
+        self.board_title.config(text=f"工作看板 · {board['workflow']['name']}")
+        running = sum(column["count"] for column in board["columns"] if column["key"] == "running")
+        review = sum(column["count"] for column in board["columns"] if column["key"] == "review")
+        done = sum(column["count"] for column in board["columns"] if column["key"] == "done")
+        self.board_sub.config(
+            text=f"{board['workflow_count']} 个工作流 · {board['count']} 张卡 · 阻塞 {board['blocked']}")
+        self.board_stats.config(text=f"执行中 {running}    待验收 {review}    已完成 {done}")
+        for child in self.board_body.winfo_children():
+            child.destroy()
+        for index, column in enumerate(board["columns"]):
+            self.make_board_column(self.board_body, index, column)
+
+    def make_board_column(self, parent, index, column):
+        accent, pale, ink = BOARD_COLORS[column["key"]]
+        frame = tk.Frame(parent, bg=BOARD_COLUMN_BG, highlightthickness=1,
+                         highlightbackground="#dde1e8", bd=0)
+        frame.grid(row=0, column=index, sticky="nsew", padx=(0, 4))
+        head = tk.Frame(frame, bg=BOARD_COLUMN_BG, padx=9, pady=8)
+        head.pack(fill="x")
+        tk.Frame(head, bg=accent, width=6, height=6).pack(side="left", padx=(0, 6))
+        tk.Label(head, text=column["label"], bg=BOARD_COLUMN_BG, fg="#354052",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        tk.Label(head, text=str(column["count"]), bg="#dfe3e9", fg="#586274",
+                 font=("Microsoft YaHei UI", 8, "bold"), padx=5, pady=1).pack(side="left", padx=5)
+        if column["wip"]:
+            tk.Label(head, text=column["wip"], bg=BOARD_COLUMN_BG, fg="#8f98a8",
+                     font=("Microsoft YaHei UI", 7)).pack(side="right")
+
+        body = tk.Frame(frame, bg=BOARD_COLUMN_BG)
+        body.pack(fill="both", expand=True, padx=(7, 5), pady=(0, 8))
+        canvas = tk.Canvas(body, bg=BOARD_COLUMN_BG, highlightthickness=0, bd=0)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        inner = tk.Frame(canvas, bg=BOARD_COLUMN_BG)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda event, c=canvas: c.configure(scrollregion=c.bbox("all")))
+        canvas.bind("<Configure>", lambda event, c=canvas, w=window: c.itemconfigure(w, width=event.width))
+        canvas.bind("<MouseWheel>", lambda event, c=canvas: c.yview_scroll(int(-event.delta / 120), "units"))
+        if not column["cards"]:
+            tk.Label(inner, text="暂无卡片", bg=BOARD_COLUMN_BG, fg="#9aa3b1",
+                     font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=24)
+        for card in column["cards"]:
+            self.make_board_card(inner, card, pale, ink)
+
+    def make_board_card(self, parent, card, pale, ink):
+        blocked = card.get("blocked")
+        border = "#eaa9b4" if blocked else "#dfe3e9"
+        frame = tk.Frame(parent, bg="#ffffff", highlightthickness=1,
+                         highlightbackground=border, bd=0, padx=8, pady=7)
+        frame.pack(fill="x", pady=(0, 6))
+        top = tk.Frame(frame, bg="#ffffff")
+        top.pack(fill="x")
+        kind = {"story": "US", "slice": "SL", "workflow": "WF"}.get(card.get("type"), "WF")
+        tk.Label(top, text=kind, bg="#f0efff" if kind == "US" else "#eaf3ff" if kind == "SL" else "#f0f2f5",
+                 fg="#5b59b8" if kind == "US" else "#3977bd" if kind == "SL" else "#70798a",
+                 font=("Microsoft YaHei UI", 7, "bold"), padx=4, pady=1).pack(side="left")
+        priority = card.get("priority") if kind != "WF" else "WF"
+        fg, bg = PRIORITY_COLORS.get(priority, ("#70798a", "#f0f2f5"))
+        tk.Label(top, text=priority, bg=bg, fg=fg, font=("Microsoft YaHei UI", 7, "bold"),
+                 padx=4, pady=1).pack(side="left", padx=4)
+        tk.Label(top, text=str(card.get("id", ""))[:14],
+                 bg="#ffffff", fg="#9aa3b2", font=("Consolas", 7)).pack(side="right")
+        title = tk.Label(frame, text=card.get("title") or "未命名卡片", bg="#ffffff", fg="#1f2633",
+                         justify="left", anchor="w", wraplength=124,
+                         font=("Microsoft YaHei UI", 9, "bold"))
+        title.pack(fill="x", pady=(5, 0))
+        meta = []
+        if card.get("round"):
+            meta.append(f"第 {card['round']} 轮")
+        if card.get("state"):
+            meta.append(state_label(card["state"], card.get("config")))
+        elif card.get("status_label"):
+            meta.append(card["status_label"])
+        if meta:
+            tk.Label(frame, text=" · ".join(meta), bg="#ffffff", fg="#7a8495", justify="left",
+                     anchor="w", wraplength=124, font=("Microsoft YaHei UI", 8)).pack(fill="x", pady=(3, 0))
+        if blocked:
+            tk.Label(frame, text="阻塞：" + (card.get("blocked_reason") or "需要人工"),
+                     bg="#fff1f3", fg="#ad3c51", justify="left", anchor="w", wraplength=124,
+                     font=("Microsoft YaHei UI", 7, "bold"), padx=5, pady=3).pack(fill="x", pady=(5, 0))
+        foot = tk.Frame(frame, bg="#ffffff")
+        foot.pack(fill="x", pady=(6, 0))
+        tk.Label(foot, text=card.get("workflow_name") or "", bg="#ffffff", fg="#98a1b1",
+                 font=("Microsoft YaHei UI", 7)).pack(side="left")
+        tk.Label(foot, text="查看 →", bg="#ffffff", fg=ink, font=("Microsoft YaHei UI", 7, "bold")).pack(side="right")
+        actions = []
+        if kind != "WF":
+            if blocked:
+                actions.append(("解除阻塞", "#eef1f5", "#4d586b",
+                                lambda item=card["id"]: self.board_action(item, unblock=True)))
+            elif card.get("status") == "design":
+                actions.append(("批准入队", "#e8f6ef", "#247454",
+                                lambda item=card["id"]: self.board_action(item, "ready")))
+            elif card.get("status") == "ready":
+                actions.append(("开始执行", "#e8f6ef", "#247454",
+                                lambda item=card["id"]: self.board_action(item, "running")))
+            elif card.get("status") == "running":
+                actions.append(("提交验收", "#fff2df", "#a76320",
+                                lambda item=card["id"]: self.board_action(item, "review")))
+            elif card.get("status") == "review":
+                actions.append(("验收通过", "#e8f6ef", "#247454",
+                                lambda item=card["id"]: self.board_action(item, "done")))
+                actions.append(("退回返工", "#fdecef", "#b33b51",
+                                lambda item=card["id"]: self.board_action(item, "ready")))
+        if actions:
+            rack = tk.Frame(frame, bg="#ffffff")
+            rack.pack(fill="x", pady=(6, 0))
+            for label, bg, fg, action in actions:
+                tk.Button(rack, text=label, command=action, bg=bg, fg=fg, relief="flat",
+                          bd=0, padx=6, pady=3, cursor="hand2",
+                          font=("Microsoft YaHei UI", 7, "bold")).pack(side="left", padx=(0, 4))
+        for widget in [frame, top, title, foot]:
+            widget.configure(cursor="hand2")
+        self.bind_board_click(frame, card.get("workflow"))
+
+    def _card_queue_file(self):
+        return self.relay.directory / "card-queue.json"
+
+    def load_card_queue(self):
+        """排队的卡片要能熬过重启：人点过一次「开始」，不该因为我在后台重启就丢掉。"""
+        try:
+            data = json.loads(self._card_queue_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        return {str(key): str(value) for key, value in data.items()} if isinstance(data, dict) else {}
+
+    def save_card_queue(self):
+        try:
+            self._card_queue_file().write_text(
+                json.dumps(getattr(self, "card_queue", {}) or {}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def queue_card(self, workflow_id, item_id):
+        """这条工作流正在跑别的轮次：把卡片排上，等它落地就自动开工，别让人先停掉在手的工作。"""
+        queue = getattr(self, "card_queue", None)
+        if queue is None:
+            queue = self.card_queue = self.load_card_queue()
+        queue[workflow_id] = item_id
+        self.save_card_queue()
+        try:
+            self.relay.promote_ready(item_id)
+        except (ValueError, KeyError):
+            pass
+        self.notice.configure(text=f"{item_id} 已排队：这一轮结束就自动开始，不用先停它")
+
+    def flush_card_queue(self):
+        queue = getattr(self, "card_queue", None)
+        if queue is None:
+            queue = self.card_queue = self.load_card_queue()
+        if not queue:
+            return False
+        started = False
+        for workflow_id, item_id in list(queue.items()):
+            busy = [task for task in self.relay.active_tasks()
+                    if (task.get("config") or {}).get("id") == workflow_id]
+            if busy:
+                continue
+            item = self.relay.get_item(item_id) if item_id else None
+            if not item or item.get("task_id"):
+                queue.pop(workflow_id, None)
+                continue
+            if item.get("status") != "ready":
+                # 卡已经不在「待执行」（被验收关掉、或被人工挪走）：留着只会每拍重试一次、
+                # 永远开工不了，还一句话都不说。
+                queue.pop(workflow_id, None)
+                self.notice.configure(text=f"{item_id} 排队作废：它现在是「{item.get('status')}」，不是待执行")
+                continue
+            workflow = next((entry for entry in self.relay.workflows()
+                             if entry["id"] == workflow_id), None)
+            if not workflow:
+                queue.pop(workflow_id, None)
+                continue
+            goal = f"{item['id']} {item['title']}"
+            if item.get("acceptance"):
+                goal += f"\n验收标准：{item['acceptance']}"
+            try:
+                self.relay.start(workflow, goal, "planner", item_id=item_id)
+            except ValueError as error:
+                queue.pop(workflow_id, None)
+                self.notice.configure(text=f"{item_id} 排队没能开工：{error}")
+                continue
+            queue.pop(workflow_id, None)
+            started = True
+            self.notice.configure(text=f"{item_id} 已开工（排在这一轮之后）")
+        self.save_card_queue()
+        return started
+
+    def board_action(self, item_id, status=None, unblock=False):
+        error = None
+        queued = ""
+        try:
+            if unblock:
+                self.relay.unblock_item(item_id)
+            elif status == "running":
+                item = self.relay.get_item(item_id)
+                if not item.get("task_id"):
+                    workflow = next((entry for entry in self.workflows
+                                     if entry["id"] == item["workflow"]), None)
+                    if not workflow:
+                        raise ValueError("找不到卡片所属的工作流")
+                    goal = f"{item['id']} {item['title']}"
+                    if item.get("acceptance"):
+                        goal += f"\n验收标准：{item['acceptance']}"
+                    try:
+                        self.relay.start(workflow, goal, "planner", item_id=item_id)
+                    except ValueError as problem:
+                        if "没结束的任务" not in str(problem) and "仍有任务" not in str(problem):
+                            raise
+                        # 点「开始」不是要被顶回来：把它排上队，等这一轮落地自己开工。
+                        self.queue_card(workflow["id"], item_id)
+                        error = None
+                        queued = f"{item_id} 已排队，这一轮结束就自动开始"
+                else:
+                    self.relay.move_item(item_id, status, actor="human", approved=True,
+                                         note="看板人工操作")
+            else:
+                self.relay.move_item(item_id, status, actor="human", approved=True,
+                                     note="看板人工操作")
+        except ValueError as problem:
+            error = str(problem)
+        self.refresh()
+        if error:
+            self.notice.configure(text=f"看板：{error}")
+            return error
+        return {"notice": queued} if queued else None
+
+    def bind_board_click(self, widget, workflow_id):
+        def click(event=None):
+            self.open_board_card(workflow_id)
+        def bind_tree(item):
+            if isinstance(item, tk.Button):
+                return
+            item.bind("<Button-1>", click)
+            for child in item.winfo_children():
+                try:
+                    child.configure(cursor="hand2")
+                except tk.TclError:
+                    pass
+                bind_tree(child)
+        bind_tree(widget)
+
+    def add_story(self):
+        if not self.workflow:
+            return
+        dialog = StoryDialog(self.root)
+        if not dialog.result:
+            return
+        story = dialog.result
+        existing = [item for item in self.relay.items(self.workflow["id"])
+                    if item.get("type") != "workflow" and item.get("type") != "slice"]
+        used = {item.get("id") for item in self.relay.items(self.workflow["id"])}
+        number = len(existing) + 1
+        while f"US-{number:02d}" in used:
+            number += 1
+        try:
+            self.relay.save_item(self.workflow, {
+                "id": f"US-{number:02d}", "type": "story", "status": "backlog",
+                "title": story["title"], "priority": story["priority"],
+                "acceptance": story.get("acceptance", ""), "note": story.get("note", ""),
+                "position": len(existing) + 1,
+            }, event="story_created")
+        except ValueError as error:
+            messagebox.showerror("无法新建故事", str(error), parent=self.root)
+            return
+        self.refresh()
+
+    def open_board_card(self, workflow_id):
+        if not workflow_id:
+            return
+        match = next((index for index, item in enumerate(self.workflows)
+                      if item["id"] == workflow_id), None)
+        if match is None:
+            return
+        self.workflow_list.selection_clear(0, "end")
+        self.workflow_list.selection_set(match)
+        self.workflow_list.see(match)
+        self.select_workflow()
+
     def select_workflow(self, event=None):
         indexes = self.workflow_list.curselection()
+        if not indexes:
+            # 列表重建 / 隐藏窗口时会短暂没有选中项。这不是“用户取消了选择”，
+            # 照字面执行会把刚选好的工作流清成“暂无工作流”。
+            return
         selected = self.workflows[indexes[0]] if indexes else None
         if selected != self.workflow:
             self.set_text(self.incoming, "", True)
@@ -773,39 +2043,655 @@ class App:
         widget.edit_reset()
         widget.configure(state="normal" if editable else "disabled")
 
+    def planner_for(self, config=None):
+        return self.planners.get(config)
+
+    def executor_for(self, config=None):
+        return self.executors.get(config)
+
+    def cleanup_files(self):
+        self.cleanup_at = time.monotonic() + 24 * 3600
+
+        def run():
+            try:
+                maintenance.cleanup(self.relay)
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
+
     def tick(self):
         try:
             changed = False
-            setup_status = self.web.poll_setup()
+            setup_status = None
+            for adapter in self.planners.all():
+                setup_status = adapter.poll_setup() or setup_status
+                adapter.poll_idle()
             if setup_status:
                 messagebox.showerror("浏览器未打开", "请检查 Chrome 安装和专用窗口状态", parent=self.root)
-            self.web.poll_idle()
+            now = time.monotonic()
+            if now >= self.cleanup_at:
+                self.cleanup_files()
             for task in self.relay.active_tasks():
-                if task["state"] == "cli_running":
-                    updated = self.dispatch.poll(task)
-                    draft = updated.get("draft") or {}
-                    if (updated["state"] == "draft" and draft.get("target") == "planner" and not draft.get("warnings")
-                            and updated["config"].get("chatgpt_after_cli")):
-                        try:
-                            updated = self.web.send(updated)
-                        except (OSError, ValueError) as error:
-                            updated = self.relay.defer_web(updated, str(error))
-                elif task["state"] == "web_running":
-                    updated = self.web.poll(task)
-                else:
-                    updated = self.relay.expire(task)
+                try:
+                    planner = self.planner_for(task["config"])
+                    executor = self.executor_for(task["config"])
+                    if task["state"] in {"cli_running", "cli_unknown"}:
+                        updated = executor.poll(task)
+                        draft = updated.get("draft") or {}
+                        if (updated["state"] == "draft" and draft.get("target") == "planner" and not draft.get("warnings")
+                                and updated["config"].get("chatgpt_after_cli")
+                                and run_mode(updated["config"]) == "auto"):
+                            try:
+                                updated = planner.send(updated)
+                            except (OSError, ValueError) as error:
+                                updated = self.relay.defer_web(updated, str(error))
+                    elif task["state"] == "web_running":
+                        if self.relay.web_overdue(task):
+                            # 网页卡住（上传/发送没回执）不能按整轮时限干等两小时：
+                            # 取消这次投递，交给“自己去会话核对”那条路判断发没发出去。
+                            updated = planner.cancel(task, "网页投递超过 5 分钟没有回执，已自动取消并核对")
+                        else:
+                            updated = planner.poll(task)
+                        if updated["state"] == "draft" and updated.get("reason"):
+                            # 网页没投出去（窗口崩了、验证没过、页面卡住）：先自己重试几次，
+                            # 只有真的只能人来过（比如网页验证）才立刻叫人，别一失败就弹。
+                            if self.worth_retrying(task["id"], updated["reason"]):
+                                updated = self.retry_later(updated, updated["reason"], now)
+                            else:
+                                updated = self.relay.attention(updated, updated["reason"])
+                    elif run_mode(task["config"]) == "auto" and (
+                            not task.get("manual_attention")
+                            or (task["state"] == "paused" and self.resumable(task))
+                            or self.dispatchable(task)):
+                        updated = self.auto_step(task, now)
+                    else:
+                        updated = self.relay.expire(task)
+                except Exception as problem:
+                    # 自动推进自己出意外（比如草稿类型没登记）时，把任务停在这一步等人看，
+                    # 不要每个 tick 弹一次 Windows 对话框把人淹了。
+                    updated = task
+                    try:
+                        self.relay.attention(self.relay.get_task(task["id"]),
+                                             f"自动推进出错：{problem}")
+                    except Exception:
+                        pass
+                if updated["state"] == "accepted" and task["state"] != "accepted":
+                    # 刚验收完的这件事记下来：不管界面当前选的是哪个工作流，
+                    # 都要把这条链的下一张卡接上。
+                    self.chain_pending = updated
                 changed |= self.workflow is not None and task["config"]["id"] == self.workflow["id"] and updated != task
                 if updated["config"] != task["config"]:
                     self.reload_current_workflow()
+            if self.flush_card_queue():
+                changed = True
+            if self.maybe_chain_next(now):
+                changed = True
+            if self.maybe_reopen_after_stop(now):
+                changed = True
             if changed:
                 self.refresh()
+            else:
+                others = [item for item in self.relay.active_tasks()
+                          if not self.task or item["id"] != self.task["id"]]
+                signature = tuple((item["id"], item["state"], item["round"]) for item in others)
+                if signature != getattr(self, "parallel_signature", None):
+                    self.show_parallel(others)
         finally:
-            self.root.after(1000 if self.dispatch.processes or self.web.process else 5000, self.tick)
+            try:
+                self.publish_state()
+            except Exception:
+                pass
+            self.root.after(1000 if self.executors.busy() or self.planners.busy() else 5000, self.tick)
+
+    def accepted_backlog(self):
+        """找出“上一件事已经验收、这条链还没接下一张卡”的工作流。"""
+        for config in self.relay.workflows():
+            try:
+                tasks = self.relay.get_tasks(config["id"])
+                if not tasks:
+                    continue
+                latest = self.relay.expire(tasks[0])
+                if latest.get("state") != "accepted":
+                    continue
+                if run_mode(latest.get("config") or config) != "auto":
+                    continue
+                if self.relay.next_auto_item(config["id"]):
+                    return latest
+            except (ValueError, KeyError, IndexError):
+                continue
+        return None
+
+    def maybe_chain_next(self, now):
+        """一张卡验收通过后，自动接着起下一张卡，不用人每次再点一下。
+
+        只在自动模式、且上一件事是真的「验收通过」时才接；人手动停掉的（stopped）
+        不接，避免把用户有意叫停的工作又拉起来。
+        """
+        if not self.workflow:
+            return False
+        if now < self.auto_chain_at:
+            return False
+        task = getattr(self, "chain_pending", None) or self.actual_task()
+        if not task or task.get("state") != "accepted":
+            # 重启或切了工作流时，“已经验收但还没接下一张”的链要从库里捞回来，
+            # 不能因为没人点一下就一直停在那。
+            task = self.accepted_backlog()
+        if not task or task.get("state") != "accepted":
+            return False
+        if run_mode(task.get("config") or {}) != "auto":
+            return False
+        workflow = task.get("config") or self.workflow
+        item = self.relay.next_auto_item(workflow["id"])
+        if not item:
+            self.chain_pending = None
+            return False
+        try:
+            card = self.relay.promote_ready(item["id"])
+            goal = card.get("title") or "按需求卡推进"
+            kids = [other["title"] for other in self.relay.items(workflow["id"])
+                    if other.get("parent") == item["id"] and other.get("title")]
+            if kids:
+                goal = goal + "：\n" + "\n".join(f"- {title}" for title in kids)
+            started = self.relay.start(workflow, goal, "planner", item["id"])
+            if self.workflow and workflow["id"] == self.workflow["id"]:
+                self.task = started
+            self.chain_pending = None
+            self.auto_chain_at = now + 20
+            self.debug_note(f"自动接下一张卡 {item['id']}：{card.get('title')}")
+            return True
+        except (OSError, ValueError, KeyError) as error:
+            # 接不上就隔一会儿再试，别每个 tick 都撞一次，也别把用户界面弹满。
+            self.auto_chain_at = now + 60
+            self.debug_note(f"自动接卡失败：{error}")
+            return False
+
+    def maybe_reopen_after_stop(self, now):
+        """ChatGPT 判了 STOP 之后，流程不替它收尾：把这一轮证据原样送回去，请它自己给方向。
+
+        返工、降标、拆卡、收部分完成，都是内容决定，只由 planner 来下；这里只负责把问题递到它面前。
+        """
+        if now < self.auto_stop_at:
+            return False
+        for task in self.relay.stop_pending():
+            if run_mode(task.get("config") or {}) != "auto":
+                continue
+            try:
+                opened = self.relay.reopen_after_stop(task)
+            except (OSError, ValueError, KeyError) as error:
+                # 这一轮压根没有报告可回放：再等也不会自己长出来，摆到任务页上让人决定。
+                if "没有可交回的执行报告" in str(error):
+                    self.relay.attention(
+                        task, "规划端判了 STOP，但这一轮没有可交回的执行报告。要么让它重新给方向，要么直接收尾。")
+                    self.auto_stop_at = now + 600
+                    self.debug_note(f"STOP 后没有报告可交回，已摆到任务页：{error}")
+                    continue
+                # 同一条链上还有别的活在接受（或者裁决次数用完）：隔一会儿再问，别每个 tick 撞一次。
+                self.auto_stop_at = now + 60
+                self.debug_note(f"STOP 后提请裁决未发出：{error}")
+                continue
+            self.auto_stop_at = now + 20
+            if self.workflow and opened["config"]["id"] == self.workflow["id"]:
+                self.task = opened
+            self.debug_note("STOP 后已把裁决权交回 ChatGPT，等它给下一步")
+            return True
+        return False
+
+    def auto_step(self, task, now):
+        """自动模式：仍用同一套协议和草稿，只替用户点发送、取回复。"""
+        if task.get("step_manual"):
+            return self.relay.expire(task)
+        state, task_id = task["state"], task["id"]
+        if state == "draft":
+            return self.auto_dispatch(task, now)
+        if state in {"planning", "reviewing"}:
+            # 自动模式下“等待 ChatGPT 方案/审阅”就是要去读回复，不再要求先手动导入一次。
+            if now >= self.auto_next.get(task_id, 0) and not self.auto_reading:
+                self.auto_read_chatgpt(task)
+            return task
+        if state == "executing" and task.get("history_import"):
+            if now >= self.auto_next.get(task_id, 0) and not self.reading_history:
+                self.auto_next[task_id] = now + 10
+                self.read_history(task)
+            return task
+        if state == "cli_unknown":
+            # 已判“待核对”的不再反复打人工提示：只要日志里后来冒出新结果，poll 会自动补收。
+            if not task.get("manual_attention"):
+                return self.relay.attention(task, task.get("reason") or "这一步需要人工核对")
+            return task
+        if state == "pending":
+            # 结果不明时自己去会话里核对：发出了就继续等回复，没发出就重发，
+            # 不再把“你去网页看一眼”甩给用户。
+            self.debug_note(f"pending tick {task_id} next={self.auto_next.get(task_id)} busy={task_id in self.auto_verifying} manual={task.get('step_manual')}")
+            if task.get("step_manual"):
+                return task
+            if now >= self.auto_next.get(task_id, 0) and task_id not in self.auto_verifying:
+                self.auto_verify_sent(task)
+            return task
+        if state == "paused":
+            return self.auto_resume(task, now)
+        return self.relay.expire(task)
+
+    def resumable(self, task):
+        """这条暂停是机器自己接着跑就行，还是必须人来定？"""
+        reason = task.get("reason") or ""
+        if task.get("step_manual") or not task.get("resume"):
+            return False
+        # ChatGPT 主动 PAUSE 是在等人回话（授权、口径），不是时钟问题：
+        # 自动续跑只会把一份没人回应的等待翻来覆去烧时间，交给人。
+        if "请求用户决策" in reason:
+            return False
+        return not any(word in reason for word in ("用户已暂停", "额度", "验证"))
+
+    def dispatchable(self, task):
+        """草稿已经写好了，只是被“人工关注”挂着：自动模式该把它发出去，别留一份稿子等人点。
+
+        用户自己喊停、网页验证、重试次数用完，这几种仍然不碰。
+        """
+        if task.get("step_manual") or task["state"] != "draft":
+            return False
+        draft = task.get("draft") or {}
+        if draft.get("target") not in {"planner", "executor"}:
+            return False
+        if not (draft.get("text") or "").strip() and not draft.get("files"):
+            return False
+        reason = task.get("reason") or ""
+        if any(word in reason for word in ("用户已暂停", "验证")):
+            return False
+        return int(self.auto_fail.get(task["id"], 0) or 0) < AUTO_RETRY_LIMIT
+
+    def auto_resume(self, task, now):
+        """自动模式下，被“打扰”停下来的活自己接着跑，不用人再点一次继续。
+
+        两条红线：用户自己喊停的不复活；额度/验证这类必须人处理的不硬冲。
+        """
+        if now < self.auto_next.get(task["id"], 0):
+            return task
+        if not self.resumable(task):
+            return task
+        reason = task.get("reason") or ""
+        tries = int(task.get("auto_resume") or 0)
+        if tries >= 2:
+            return self.relay.attention(task, f"{reason}（自动续跑 {tries} 次仍没跑成，交给人看）")
+        try:
+            if "时限" in reason:
+                # 单轮时限到了不算失败，只是这一步还没跑完：自己续命再接着跑。
+                task = self.relay.extend(task, 30)
+            resumed = self.relay.control(task, "resume")
+            if resumed.get("manual_attention"):
+                # 暂停时挂上的人工标记要一起摘掉，否则任务回到草稿又被挡在自动推进外面。
+                resumed = self.relay.clear_attention(resumed, mode="auto", step_manual=False)
+            resumed = self.relay._change(resumed, "auto_resumed", {"tries": tries + 1},
+                                         auto_resume=tries + 1)
+        except ValueError as error:
+            return self.relay.attention(task, str(error))
+        self.auto_next[task["id"]] = now + 15
+        self.debug_note(f"自动续跑 {task['id']}：{reason[:40]}")
+        return resumed
+
+    def backoff(self, task_id):
+        """自动推进失败后的等待时间，统一取 relay.BACKOFF，别在调用点各写一个数字。"""
+        fails = int(self.auto_fail.get(task_id, 0) or 0)
+        return BACKOFF[min(fails, len(BACKOFF) - 1)]
+
+    def worth_retrying(self, task_id, text):
+        """这个错是我自己能碰运气修好的，还是真的只能人来定？"""
+        if "验证" in text:
+            # 网页验证必须有人过一下；自动重试只会把保留窗口关掉重开，白烧三次。
+            return False
+        tries = int(self.auto_fail.get(task_id, 0) or 0)
+        if any(word in text for word in ("正在", "另一条", "等待")):
+            # 浏览器被占用也要有上限，否则锁一旦漏放就是无限“正在使用”。
+            return tries < CONTENTION_LIMIT
+        return tries < AUTO_RETRY_LIMIT
+
+    def retry_later(self, task, text, now):
+        """记下这次失败、排下次重试，并把原因留在任务上（日志里能看见第几次）。"""
+        tries = int(self.auto_fail.get(task["id"], 0) or 0) + 1
+        self.auto_fail[task["id"]] = tries
+        self.auto_next[task["id"]] = now + self.backoff(task["id"])
+        return self.relay.defer_web(task, f"{text}（第 {tries} 次自动重试）")
+
+    def auto_dispatch(self, task, now):
+        task_id, draft = task["id"], task.get("draft") or {}
+        if now < self.auto_next.get(task_id, 0):
+            return task
+        target = draft.get("target")
+        if target == "planner":
+            if not (draft.get("text") or "").strip() and not draft.get("files"):
+                return self.relay.attention(task, "草稿是空的，自动发送已暂停")
+            if self.last_planner_digest(task) is None and task_id not in self.auto_baseline:
+                if not self.auto_reading:
+                    self.auto_baseline_read(task)
+                self.auto_next[task_id] = now + self.backoff(task_id)
+                return task
+            if task_id in self.auto_sending:
+                return task
+            # 投递一次要等浏览器两分钟，绝不能在界面线程里干等：那会把整个网页卡住。
+            self.auto_sending.add(task_id)
+            self.auto_next[task_id] = now + CHATGPT_POLL_SECONDS
+            box = queue.Queue(1)
+            planner = self.planner_for(task["config"])
+
+            def deliver():
+                try:
+                    box.put((planner.send(task, force=True), ""))
+                except Exception as problem:
+                    box.put((None, str(problem) or "投递失败"))
+
+            def landed():
+                try:
+                    updated, problem = box.get_nowait()
+                except queue.Empty:
+                    self.root.after(200, landed)
+                    return
+                self.auto_sending.discard(task_id)
+                try:
+                    current = self.relay.expire(self.relay.get_task(task_id))
+                    if updated is None:
+                        if self.worth_retrying(task_id, problem):
+                            self.retry_later(current, problem, time.monotonic())
+                        else:
+                            self.relay.attention(current, problem)
+                    else:
+                        self.auto_fail[task_id] = 0
+                except Exception:
+                    pass
+                self.refresh()
+
+            threading.Thread(target=deliver, name="relay-send", daemon=True).start()
+            self.root.after(200, landed)
+            return task
+        if target != "executor":
+            return self.relay.attention(task, "这条草稿不知道该发给谁，已转人工")
+        if draft.get("kind") != "work":
+            return self.relay.attention(task, "这条不是执行任务，自动投递已暂停")
+        if not task["config"].get("cli"):
+            label = runtime.executor_label(runtime.executor_kind(task["config"]))
+            return self.relay.attention(task, f"工作流没有配置{label}，自动发送需要人工处理")
+        if task.get("cli_disabled"):
+            label = runtime.executor_label(runtime.executor_kind(task["config"]))
+            return self.relay.attention(task, f"{label} 已被接管或停用，自动发送已暂停")
+        try:
+            updated = self.executor_for(task["config"]).dispatch(task)
+        except (OSError, ValueError) as error:
+            text = str(error)
+            if self.worth_retrying(task_id, text):
+                return self.retry_later(task, text, now)
+            return self.relay.attention(task, text)
+        self.auto_next[task_id] = now + 5
+        return updated
+
+    def auto_baseline_read(self, task):
+        """首轮先记下会话里已有的最后一条回复，再发送，避免把旧回复当成本轮结果。"""
+        task_id = task["id"]
+        self.auto_reading.add(task_id)
+        result = queue.Queue(1)
+        planner = self.planner_for(task["config"])
+
+        def read():
+            try:
+                payload, history = planner.read(task["config"], "assistant")
+                result.put((payload, history))
+            except Exception as error:
+                result.put(("", {"error": str(error) or "读不到已有回复"}))
+        def finish():
+            try:
+                payload, history = result.get_nowait()
+            except queue.Empty:
+                self.root.after(150, finish)
+                return
+            self.auto_reading.discard(task_id)
+            reason = (history or {}).get("error", "")
+            message_id = (history or {}).get("message_id") or ""
+            self.auto_baseline[task_id] = {
+                "id": message_id if payload else "",
+                "digest": digest(payload) if payload else "",
+            }
+            if not payload:
+                self.auto_fail[task_id] = self.auto_fail.get(task_id, 0) + 1
+                if self.auto_fail[task_id] >= 3:
+                    self.relay.attention(self.relay.get_task(task_id),
+                                         f"首轮读取旧回复做基线失败：{reason}")
+            self.auto_next[task_id] = time.monotonic() + self.backoff(task_id)
+
+        threading.Thread(target=read, daemon=True).start()
+        self.root.after(150, finish)
+
+    def debug_note(self, text):
+        try:
+            with (self.relay.directory / "debug.log").open("a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%H:%M:%S')} {text}\n")
+        except OSError:
+            pass
+
+    def auto_verify_sent(self, task):
+        """网页结果不明时自己回会话里找这条消息，判断到底发没发出去。"""
+        task_id = task["id"]
+        if task_id in self.auto_verifying or task.get("state") != "pending":
+            return
+        self.auto_verifying.add(task_id)
+        self.auto_next[task_id] = time.monotonic() + 30
+        result = queue.Queue(1)
+        planner = self.planner_for(task["config"])
+        text = (task.get("draft") or {}).get("text") or ""
+
+        def probe():
+            self.debug_note(f"probe start {task_id} needle={(text or '')[:20]!r}")
+            try:
+                found = planner.probe(task["config"], text)
+                self.debug_note(f"probe done {task_id} found={found}")
+                result.put((found, ""))
+            except Exception as error:
+                self.debug_note(f"probe error {task_id} {error}")
+                result.put((None, str(error) or "核对发送结果失败"))
+
+        def finish():
+            try:
+                found, reason = result.get_nowait()
+            except queue.Empty:
+                self.root.after(150, finish)
+                return
+            self.auto_verifying.discard(task_id)
+            current = self.relay.expire(self.relay.get_task(task_id))
+            if current["revision"] != task["revision"] or current["state"] != "pending":
+                self.debug_note(f"finish skip {task_id} rev {task['revision']}->{current['revision']} state {current['state']}")
+                return
+            if found is None:
+                fails = self.auto_fail.get(task_id, 0) + 1
+                self.auto_fail[task_id] = fails
+                # 被网页挡住（403/验证/限流）时别每 30 秒开一次窗口，越开越挡；
+                # 按 1、2、5、10 分钟退避，自己等它松开。
+                blocked = any(word in reason for word in ("403", "验证", "访问", "HTTP"))
+                step = min(fails, 4) * (300 if blocked else CHATGPT_POLL_SECONDS)
+                self.auto_next[task_id] = time.monotonic() + max(step, 60)
+                if fails >= 3 and not blocked:
+                    self.relay.attention(current, f"核对消息是否已发出失败：{reason}")
+            elif found:
+                self.auto_fail[task_id] = 0
+                self.relay.resolve(current, True)
+            else:
+                self.auto_fail[task_id] = 0
+                self.relay.resolve(current, False)
+            if self.workflow and current["config"]["id"] == self.workflow["id"]:
+                self.refresh()
+
+        threading.Thread(target=probe, daemon=True).start()
+        self.root.after(150, finish)
+
+    def auto_read_chatgpt(self, task):
+        task_id = task["id"]
+        if task_id in self.auto_reading or task.get("state") not in {"planning", "reviewing"}:
+            return
+        self.auto_reading.add(task_id)
+        self.auto_next[task_id] = time.monotonic() + CHATGPT_POLL_SECONDS
+        result = queue.Queue(1)
+        planner = self.planner_for(task["config"])
+
+        def read():
+            try:
+                payload, history = planner.read(task["config"], "assistant")
+                result.put((payload, history, ""))
+            except Exception as error:
+                result.put((None, {}, str(error) or f"读取 {planner_name(task['config'])} 最新回复失败"))
+
+        def finish():
+            try:
+                payload, history, reason = result.get_nowait()
+            except queue.Empty:
+                self.root.after(150, finish)
+                return
+            self.auto_reading.discard(task_id)
+            current = self.relay.expire(self.relay.get_task(task_id))
+            if current["revision"] != task["revision"] or current["state"] not in {"planning", "reviewing"}:
+                return
+            if payload is None:
+                fails = self.auto_fail.get(task_id, 0) + 1
+                self.auto_fail[task_id] = fails
+                self.auto_next[task_id] = time.monotonic() + CHATGPT_POLL_SECONDS
+                if fails >= 20:
+                    self.relay.attention(current, f"连续 {fails} 次没取到新的 {planner_name(current.get('config'))} 回复：{reason}")
+            elif not self.mentions_task(task_id, payload) and not current.get("partial"):
+                # 页面最新回复不属于本轮（多半还是上一轮的方案或设计稿），先当没取到，继续等。
+                # 方案续写的回复本来就只有正文、不会带任务号，这时按 partial 放行。
+                fails = self.auto_fail.get(task_id, 0) + 1
+                self.auto_fail[task_id] = fails
+                # 每失败一次就拉长间隔：否则同一张旧回复会让人看着它每 60 秒开一次浏览器。
+                self.auto_next[task_id] = time.monotonic() + CHATGPT_POLL_SECONDS * min(fails, 5)
+                if fails >= 8:
+                    self.relay.attention(
+                        current, f"{planner_name(current.get('config'))} 最新回复不是本轮结果（没带本轮任务号），请核对会话后重试")
+            else:
+                self.auto_fail[task_id] = 0
+                text_digest = digest(payload)
+                message_id = (history or {}).get("message_id") or ""
+                known_id = self.last_planner_message_id(current)
+                known_digest = self.last_planner_digest(current)
+                base = self.auto_baseline.get(task_id) or {}
+                same = False
+                if message_id and (known_id or base.get("id")):
+                    same = message_id == (known_id or base.get("id"))
+                else:
+                    same = text_digest == (known_digest or base.get("digest"))
+                if same:
+                    self.auto_baseline[task_id] = {"id": message_id, "digest": text_digest}
+                else:
+                    self.relay.capture(current, payload, "planner", history=history)
+                    self.auto_baseline.pop(task_id, None)
+            if self.workflow and current["config"]["id"] == self.workflow["id"]:
+                self.refresh()
+
+        threading.Thread(target=read, daemon=True).start()
+        self.root.after(150, finish)
+
+    def mentions_task(self, task_id, payload):
+        """回复里有没有本轮任务号：模型抄漏末位也认（前缀 8 位对上就算）。"""
+        return task_id in payload or (task_id[:8] and task_id[:8] in payload)
+
+    def last_planner_message_id(self, task):
+        for event in reversed(self.relay.events(task["id"])):
+            data = event["data"]
+            if data.get("source") == "planner" and data.get("message_id"):
+                return data["message_id"]
+        return ""
+
+    def last_planner_digest(self, task):
+        for event in reversed(self.relay.events(task["id"])):
+            data = event["data"]
+            if data.get("source") == "planner" and data.get("raw"):
+                return data.get("sha256") or digest(data["raw"])
+        return None
+
+    def toggle_more(self):
+        self.more_open = not self.more_open
+        if self.more_open:
+            self.advanced.pack(fill="x", pady=(4, 0), before=self.notice)
+            self.more_button.config(text="收起更多 ▴")
+        else:
+            self.advanced.pack_forget()
+            self.more_button.config(text="更多操作 ▾")
+
+    def layout_controls(self, task, config):
+        mode = run_mode(config)
+        state = (task or {}).get("state")
+        attention = needs_human(task)
+        step_manual = bool((task or {}).get("step_manual"))
+        terminal = state in TERMINAL
+        supplement_ok = False
+        visible = []
+        if attention:
+            self.attention_label.config(
+                text=(f"发送结果待核对：请在 {planner_name((task or {}).get('config'))} 里确认正文和附件是否已经发出"
+                      if state == "pending"
+                      else f"⚠ 需要人工：{(task or {}).get('reason') or '自动流程卡住了'}"))
+            visible = ([self.sent_button, self.unsent_button, self.stop_button] if state == "pending"
+                       else [self.retry_button, self.step_button, self.stop_button])
+        else:
+            self.attention_label.config(text="")
+            if task and not terminal:
+                owns_cli = bool(self.executor_for(task["config"]).owns(task))
+                supplement_ok = state == "cli_running" and owns_cli
+                if step_manual:
+                    if state == "draft":
+                        visible = [self.copy_button]
+                    elif state == "cli_running" and owns_cli:
+                        visible = [self.supplement_button]
+                    elif state == "cli_running":
+                        visible = [self.recover_button]
+                    else:
+                        visible = []
+                    visible += [self.resumeauto_button, self.stop_button]
+                elif mode == "auto":
+                    if state == "paused":
+                        visible = [self.resume_button, self.stop_button]
+                    elif state == "pending":
+                        visible = [self.sent_button, self.unsent_button, self.stop_button]
+                    elif state == "cli_running":
+                        visible = ([self.supplement_button] if owns_cli else [self.recover_button]) + [self.stop_button]
+                    elif state in {"draft", "web_running", "cli_unknown"}:
+                        visible = [self.stop_button]
+                    else:
+                        visible = [self.pause_button, self.stop_button]
+                else:
+                    if state == "pending":
+                        visible = [self.sent_button, self.unsent_button, self.stop_button]
+                    elif state == "paused":
+                        visible = [self.resume_button, self.stop_button]
+                    elif state in {"planning", "reviewing"}:
+                        visible = [self.new_planner, self.stop_button]
+                    elif state == "executing" and task.get("history_import"):
+                        visible = [self.new_executor, self.stop_button]
+                    elif state == "cli_unknown":
+                        visible = [self.recover_button, self.resume_button, self.stop_button]
+                    elif state == "cli_running":
+                        visible = ([self.supplement_button] if owns_cli else [self.recover_button]) + [self.stop_button]
+                    else:
+                        visible = ([self.copy_button] if state == "draft" else []) + [self.stop_button]
+            else:
+                visible = [self.reopen_button, self.new_planner, self.new_executor]
+        for control in self.primary_controls + [self.retry_button, self.step_button, self.resumeauto_button]:
+            control.pack_forget()
+        for control in visible:
+            control.pack(in_=self.primary, fill="x", pady=1)
+        self.pause_button.configure(state="normal" if task and state not in TERMINAL
+                                    and state not in {"pending", "paused", "cli_running", "cli_unknown",
+                                                      "web_running"} else "disabled")
+        self.resume_button.configure(state="normal" if state == "paused" else "disabled")
+        self.reopen_button.configure(state="normal" if terminal else "disabled")
+        self.supplement_button.configure(state="normal" if supplement_ok else "disabled")
+        self.mode_auto_button.config(text="● 自动" if mode == "auto" else "自动")
+        self.mode_manual_button.config(text="● 手动" if mode == "manual" else "手动")
 
     def reload_current_workflow(self):
         self.workflows = self.relay.workflows()
         if self.workflow:
             self.workflow = next(item for item in self.workflows if item["id"] == self.workflow["id"])
+
+    def show_parallel(self, others):
+        self.parallel.config(text=("并行任务：\n" + "\n".join(
+            f"{item['config']['name']} · {state_label(item['state'], item.get('config'))}"
+            for item in others[:4]) if others else "并行任务：无"))
+        self.parallel_signature = tuple((item["id"], item["state"], item["round"]) for item in others)
 
     def refresh(self, *, keep_draft=False):
         tasks = self.relay.get_tasks(self.workflow["id"]) if self.workflow else []
@@ -814,6 +2700,10 @@ class App:
         state = task.get("state")
         draft = task.get("draft") or {}
         config = task.get("config") if state and state not in TERMINAL else self.workflow
+        executor_label = runtime.executor_short(runtime.executor_kind(config or {}))
+        names = {"planner": planner_name(config), "executor": executor_label}
+        for side, panel in self.latest_tabs.items():
+            self.tabs.tab(panel, text=f"{names[side]} 原文")
         mode = task.get("mode") if state and state not in TERMINAL else (config or {}).get("mode")
         cli = (config or {}).get("cli") if state in TERMINAL or not task.get("cli_disabled") else None
         reading = task.get("id") in self.reading_history and state in {"executing", "planning", "reviewing"}
@@ -823,29 +2713,32 @@ class App:
         auto_web = draft.get("target") == "planner" and (config or {}).get("chatgpt_auto", True)
         auto_cli = cli and draft.get("kind") == "work"
         filling = state == "web_running" and draft.get("web_mode") == "fill"
-        backend = " · 豆包 CLI" if cli else ""
-        self.binding.config(text=(f"{config['name']}\n豆包会话 · {config['doubao']}\n{MODES[mode]}{backend}"
+        backend = f" · {executor_label}" if cli else ""
+        mode_text = "自动" if run_mode(config) == "auto" else "手动"
+        self.binding.config(text=(f"{config['name']}\n{names['executor']}会话 · {config.get('doubao') or '未命名'}\n{MODES[mode]} · {mode_text}{backend}"
                                   if config else "新建工作流以保存两端会话。"))
         reason = task.get("reason", "")
         if reading:
-            reason = ("正在读取 ChatGPT 最新回复和图片…" if state == "planning"
-                      else "正在读取 ChatGPT 审阅回复和图片…" if state == "reviewing"
-                      else "正在读取已绑定豆包会话的最新回复和图片…")
-        state_text = "填充 ChatGPT 网页" if filling else STATES.get(state, "暂无任务")
+            reason = (f"正在读取 {names['planner']} 最新回复和图片…" if state == "planning"
+                      else f"正在读取 {names['planner']} 审阅回复和图片…" if state == "reviewing"
+                      else f"正在读取已绑定{names['executor']}会话的最新回复和图片…")
+        state_text = state_label(state, config, filling=filling)
         self.status.config(text=(f"{state_text} · 第 {task['round']} 轮\n任务 {task['id']}\n{reason}".rstrip()
                                  if task else "暂无任务"))
+        others = [item for item in self.relay.active_tasks() if not task or item["id"] != task["id"]]
+        self.show_parallel(others)
         incoming = WAITING.get(state) if not reading else None
-        self.incoming_label.config(text=f"{NAMES[incoming]}完整回复" if incoming else "原始回复")
+        self.incoming_label.config(text=f"{names[incoming]}完整回复" if incoming else "原始回复")
         self.incoming.configure(state="normal" if incoming else "disabled")
         if incoming == "executor" and task.get("cli_received") and not self.incoming.get("1.0", "end-1c").strip():
             self.set_text(self.incoming, task["cli_received"]["raw"], True)
-        self.outgoing_label.config(text=f"发送草稿 · {NAMES[draft['target']]}" if draft else "发送草稿")
+        self.outgoing_label.config(text=f"发送草稿 · {names[draft['target']]}" if draft else "发送草稿")
         if not keep_draft:
             self.set_text(self.outgoing, draft.get("text", ""), state == "draft")
             self.files = list(draft.get("files", []))
         self.show_files()
-        owns_process = bool(task and task["id"] in self.dispatch.processes)
-        owns_web = bool(task and task["id"] == self.web.task_id)
+        owns_process = bool(task and self.executor_for(task["config"]).owns(task))
+        owns_web = bool(task and self.planner_for(task["config"]).owns(task))
         needs_takeover = state == "cli_unknown" or (state == "cli_running" and not owns_process)
         can_switch = bool(task) and state != "pending" and self.relay.can_enable_auto(task)
         enabled = {
@@ -862,7 +2755,11 @@ class App:
             self.sent_button: state == "pending" or can_switch, self.unsent_button: state == "pending",
             self.partial_button: state == "pending",
             self.pause_button: bool(state and state not in TERMINAL | {"pending", "paused", "cli_running", "cli_unknown", "web_running"}),
-            self.resume_button: state == "paused" or needs_takeover, self.manual_button: state == "paused" and mode == "guided",
+            self.resume_button: state == "paused" or needs_takeover,
+            self.recover_button: state == "cli_unknown" or (state == "cli_running" and not owns_process),
+            self.supplement_button: state == "cli_running" and owns_process,
+            self.reopen_button: bool(state and state in TERMINAL),
+            self.manual_button: state == "paused" and mode == "guided",
             self.extend_button: state == "paused" and self.relay.timeout(task, include_paused=True),
             self.skip_button: state == "executing",
             self.accept_button: bool(state and state not in TERMINAL | {"pending", "cli_running", "cli_unknown", "web_running"}),
@@ -870,17 +2767,23 @@ class App:
         }
         for control, active in enabled.items():
             control.configure(state="normal" if active else "disabled")
-        self.new_planner.config(text="正在读取 ChatGPT 最新回复…" if reading and state == "planning" else
-                                "重新读取 ChatGPT 最新回复" if retry_chatgpt and state == "planning" else
-                                "正在读取 ChatGPT 审阅回复…" if reading and state == "reviewing" else
-                                "读取 ChatGPT 审阅回复" if retry_chatgpt else
-                                "输入初始目标" if mode != "manual" else "开始 ChatGPT → 豆包")
-        self.new_executor.config(text="重新读取豆包最新回复" if retry_history else "开始 豆包 → ChatGPT")
-        self.copy_button.config(text="确认并发送至 ChatGPT" if auto_web else
-                                "确认并发送至豆包 CLI" if auto_cli else "核对目标并复制草稿")
+        self.new_planner.config(text=f"正在读取 {names['planner']} 最新回复…" if reading and state == "planning" else
+                                f"重新读取 {names['planner']} 最新回复" if retry_chatgpt and state == "planning" else
+                                f"正在读取 {names['planner']} 审阅回复…" if reading and state == "reviewing" else
+                                f"读取 {names['planner']} 审阅回复" if retry_chatgpt else
+                                "输入初始目标" if mode != "manual" else f"开始 {names['planner']} → {executor_label}")
+        self.new_executor.config(text=f"重新读取{executor_label}最新回复" if retry_history
+                                 else f"开始 {executor_label} → {names['planner']}")
+        self.open_chatgpt_button.config(text=f"打开绑定的 {names['planner']} 会话")
+        self.open_profile_button.config(text=f"登录专用 {names['planner']} 浏览器")
+        self.open_doubao_button.config(text=f"打开{executor_label}")
+        self.recover_button.config(text=f"从{executor_label}补收本轮结果")
+        self.fill_button.config(text=f"复制文本和附件到 {names['planner']}")
+        self.copy_button.config(text=f"确认并发送至 {names['planner']}" if auto_web else
+                                f"确认并发送至{executor_label}" if auto_cli else "核对目标并复制草稿")
         self.sent_button.config(text="启用后续自动投递" if can_switch else "确认已发送")
-        self.resume_button.config(text="核对后接管豆包结果" if needs_takeover else "继续")
-        self.stop_button.config(text="停止豆包 CLI" if owns_process else
+        self.resume_button.config(text=f"核对后接管{executor_label}结果" if needs_takeover else "继续")
+        self.stop_button.config(text=f"停止{executor_label}" if owns_process else
                                 "中止填充并关闭窗口" if filling else
                                "中止网页投递" if owns_web else
                                 "核对网页投递" if state == "web_running" else "停止本地任务")
@@ -890,22 +2793,23 @@ class App:
                       if draft.get("web_mode") == "fill" else
                       "请检查已绑定会话中的正文和附件。结果不确定时保留此状态。")
         elif state in {"cli_running", "cli_unknown"}:
-            notice = ("等待豆包 CLI 返回终态。" if owns_process else "请先在豆包中核对任务状态。")
+            notice = (f"等待{executor_label}返回终态。" if owns_process else f"请先在{executor_label}中核对任务状态。")
             if draft:
                 notice += f"\n本地日志 {self.relay.cli_logs(task)}"
         elif state == "web_running":
             notice = ("正在把正文和附件填入专用 Chrome，不会自动发送。完成后请在网页确认并手动发送。"
                       if filling else
-                      "正在核对 ChatGPT 会话、上传附件和确认发送。" if owns_web else "请核对上一轮网页投递是否送达。")
+                      f"正在核对 {names['planner']} 会话、上传附件和确认发送。" if owns_web else "请核对上一轮网页投递是否送达。")
         elif state == "draft" and auto_web:
             notice = "确认后由专用 Chrome 投递所选正文与附件。首次使用请先登录专用浏览器。"
         elif state == "reviewing":
-            notice = ("正在从专用 Chrome 读取 ChatGPT 审阅回复和图片，读回后自动生成下一轮草稿。"
+            notice = (f"正在从专用 Chrome 读取 {names['planner']} 审阅回复和图片，读回后自动生成下一轮草稿。"
                       if reading else
-                      "可点「读取 ChatGPT 审阅回复」自动取回最新回复；读不到时复制回复并点「核对来源并导入回复」。")
+                      f"可点「读取 {names['planner']} 审阅回复」自动取回最新回复；读不到时复制回复并点「核对来源并导入回复」。")
         elif state in {"planning", "reviewing", "draft"} and cli and config.get("chatgpt_after_cli"):
-            notice = "确认发给豆包 CLI 后，执行回执和附件会自动发到 ChatGPT。"
+            notice = f"确认发给{executor_label}后，执行回执和附件会自动发到 {names['planner']}。"
         self.notice.configure(text=notice)
+        self.layout_controls(task, config)
         self.history_items = []
         self.history.delete(0, "end")
         self.set_text(self.details, "", False)
@@ -919,6 +2823,8 @@ class App:
             latest = next((event for event in self.history_items
                            if event["data"].get("source") == side and "raw" in event["data"]), None)
             self.set_text(widget, self.history_text(latest) if latest else "", False)
+        self.refresh_board()
+        self.refresh_setups()
 
     def sync_task(self):
         if not self.workflow:
@@ -942,6 +2848,20 @@ class App:
 
     def start(self, source, goal=None):
         task = self.task or {}
+        # 看板卡片上的「开始」传的是卡片号，这里翻译成“按需求卡起一个规划任务”，
+        # 不然它会当成来源校验直接报“无效的来源”。
+        item_id = None
+        if source not in {"planner", "executor"}:
+            item_id, source = source, "planner"
+            # 卡片本身就是需求：目标直接用卡上的标题和它的切片，别再弹框问用户，
+            # 那个框会把整个桌面端卡住，网页那边的按钮就变成“没反应”。
+            card = self.relay.get_item(item_id)
+            if goal is None:
+                goal = card.get("title") or "按需求卡推进"
+                kids = [other["title"] for other in self.relay.items(self.workflow["id"])
+                        if other.get("parent") == item_id and other.get("title")]
+                if kids:
+                    goal = goal + "：\n" + "\n".join(f"- {title}" for title in kids)
         reread = bool(source == "planner" and task.get("state") == "reviewing")
         if source == "planner" and not reread and self.workflow["mode"] == "guided" and goal is None:
             goal = simpledialog.askstring("初始目标", "输入 ChatGPT 需要规划和验收的目标", parent=self.root)
@@ -949,7 +2869,8 @@ class App:
                 return
         retry = ((source == "executor" and task.get("history_import") and task["state"] == "executing")
                  or (source == "planner" and task.get("chatgpt_import") and task["state"] == "planning"))
-        task = self.actual_task() if retry or reread else self.relay.start(self.workflow, goal or "", source)
+        task = (self.actual_task() if retry or reread
+                else self.relay.start(self.workflow, goal or "", source, item_id))
         if source == "executor" and task.get("history_import"):
             self.read_history(task)
         elif source == "planner" and (reread or (task.get("chatgpt_import") and task["state"] == "planning")):
@@ -970,7 +2891,7 @@ class App:
             try:
                 result.put((self.relay.read_doubao_history(task["config"]), ""))
             except Exception as error:
-                result.put((None, str(error) or "读取豆包最新回复失败"))
+                result.put((None, str(error) or f"读取{executor_name(task['config'])}最新回复失败"))
 
         def finish():
             try:
@@ -998,14 +2919,15 @@ class App:
             return
         self.reading_history.add(task_id)
         result = queue.Queue(1)
+        planner = self.planner_for(task["config"])
 
         def read():
             try:
                 role = "assistant" if task["state"] == "reviewing" else None
-                payload, history = self.web.read(task["config"], role)
+                payload, history = planner.read(task["config"], role)
                 result.put((payload, history, ""))
             except Exception as error:
-                result.put((None, None, str(error) or "读取 ChatGPT 最新回复失败"))
+                result.put((None, None, str(error) or f"读取 {planner_name(task['config'])} 最新回复失败"))
 
         def finish():
             try:
@@ -1061,19 +2983,20 @@ class App:
         if not manual and cli and prepared["kind"] == "work" and not task.get("cli_disabled"):
             return self.send_cli(task, cli)
         if not manual and prepared["target"] == "executor" and cli and task.get("cli_disabled"):
-            raise ValueError("豆包 CLI 已停用，请用网页端「发送到豆包」自动恢复，或点「改用手动发送」走复制粘贴。")
+            raise ValueError(f"{executor_name((task or {}).get('config'))} 已停用，请用网页端「发送到执行端」自动恢复，或点「改用手动发送」走复制粘贴。")
         if not manual and prepared["target"] == "planner" and task["config"].get("chatgpt_auto", True):
             if self.ask(
-                "确认发送至 ChatGPT",
+                f"确认发送至 {planner_name(task['config'])}",
                 f"{task['config']['chatgpt']}\n将自动发送当前草稿和 {len(self.files)} 件已选附件。",
             ):
-                self.web.send(self.save_draft(refresh=False))
+                self.planner_for(task["config"]).send(self.save_draft(refresh=False))
                 self.refresh()
             return
         target = self.identify(task, prepared["target"])
         risk = "\n本轮标记了人工授权。请确认有权执行草稿中列出的操作。" if prepared["approval"] else ""
+        side = {"planner": planner_name(task["config"]), "executor": executor_name(task["config"])}
         if not self.ask(
-            "核对中转草稿", f"目标为 {NAMES[prepared['target']]}\n{target}\n"
+            "核对中转草稿", f"目标为 {side[prepared['target']]}\n{target}\n"
             f"请检查正文和 {len(self.files)} 个已选附件。确认后复制正文。{risk}",
         ):
             return
@@ -1089,13 +3012,13 @@ class App:
         draft = task["draft"]
         if draft["target"] != "planner":
             if self.web_trust:
-                raise ValueError("只有目标为 ChatGPT 的草稿才能填入网页")
-            messagebox.showinfo("填入 ChatGPT", "只有目标为 ChatGPT 的草稿才能填入网页。", parent=self.root)
+                raise ValueError(f"只有目标为 {planner_name(task['config'])} 的草稿才能填入网页")
+            messagebox.showinfo(f"填入 {planner_name(task['config'])}", f"只有目标为 {planner_name(task['config'])} 的草稿才能填入网页。", parent=self.root)
             return
         extra = ("\n当前任务处于「发送结果待核对」，填入不会清除该状态；"
                  "如果上一轮可能已经发过，请自己确认不要重复提交。" if task["state"] == "pending" else "")
         if not self.ask(
-            "填入 ChatGPT（不发送）",
+            f"填入 {planner_name(task['config'])}（不发送）",
             f"{task['config']['chatgpt']}\n将在专用 Chrome 中填入当前正文和 {len(self.files)} 个附件，"
             f"不会自动点发送。请在网页核对后自行发送，再回到这里点「确认已发送」。{extra}",
         ):
@@ -1103,32 +3026,156 @@ class App:
         try:
             if task["state"] == "draft":
                 task = self.save_draft(refresh=False)
-            self.web.fill(task)
+            self.planner_for(task["config"]).fill(task)
         except ValueError as error:
             if self.web_trust:
                 raise
-            messagebox.showwarning("填入 ChatGPT", str(error), parent=self.root)
+            messagebox.showwarning(f"填入 {planner_name(task['config'])}", str(error), parent=self.root)
         self.refresh()
 
     def send_cli(self, task, cli):
         identity = cli["session"] or "新建会话，首次成功后绑定"
+        label = runtime.executor_label(runtime.executor_kind(task["config"]))
         risk = "\n此任务标记为需要授权，请核对具体操作。" if task["draft"]["approval"] else ""
-        followup = "\n豆包完成后将自动把审阅草稿及交付附件发送到 ChatGPT。" if task["config"].get("chatgpt_after_cli") else ""
+        followup = f"\n{label}完成后将自动把审阅草稿及交付附件发送到 ChatGPT。" if task["config"].get("chatgpt_after_cli") else ""
         if not self.ask(
-            "确认发送至豆包 CLI",
-            f"会话 · {task['config']['doubao']}\n{identity}\n项目目录 · {cli['project']}\n"
+            f"确认发送至{label}",
+            f"会话 · {task['config'].get('doubao') or label}\n{identity}\n项目目录 · {cli['project']}\n"
             f"将发送当前草稿和 {len(self.files)} 件已选文件。{risk}{followup}",
         ):
             return
-        self.dispatch.dispatch(self.save_draft(refresh=False))
+        self.executor_for(task["config"]).dispatch(self.save_draft(refresh=False))
         self.refresh()
+
+    def recover_cli(self):
+        task = self.actual_task()
+        label = runtime.executor_label(runtime.executor_kind((task or {}).get("config") or {}))
+        if (task or {}).get("state") not in {"cli_running", "cli_unknown"}:
+            raise ValueError(f"当前没有等待{label}结果的轮次")
+        executor = self.executor_for(task["config"])
+        if executor.owns(task):
+            raise ValueError("这条 CLI 仍在本程序里运行，等它结束或先补充信息")
+        if not (task["config"].get("cli") or {}).get("session"):
+            raise ValueError(f"此任务还没绑定{label}会话，无法补收，请到{label}核对后接管")
+        task_id = task["id"]
+        if task_id in self.reading_history:
+            return
+        self.reading_history.add(task_id)
+        binding = task["config"]["cli"]
+        result = queue.Queue(1)
+
+        def read():
+            try:
+                result.put((executor.latest(binding), ""))
+            except Exception as error:
+                result.put((None, str(error) or f"读取{label}最新答复失败"))
+
+        def finish():
+            try:
+                raw, reason = result.get_nowait()
+            except queue.Empty:
+                self.root.after(150, finish)
+                return
+            self.reading_history.discard(task_id)
+            message = ""
+            if raw is None:
+                message = f"补收失败：{reason}"
+            else:
+                try:
+                    executor.commit_recovery(self.relay.get_task(task_id), raw)
+                    message = f"已从{label}会话补收本轮答复和交付，草稿已生成，请核对。"
+                except Exception as error:
+                    message = f"补收失败：{error}"
+            self.refresh()
+            self.notice.configure(text=message)
+            if "失败" in message:
+                try:
+                    with (self.relay.directory / "recover.log").open("a", encoding="utf-8") as log:
+                        log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {task_id} {message}\n")
+                except OSError:
+                    pass
+
+        threading.Thread(target=read, daemon=True).start()
+        self.root.after(150, finish)
+
+    def reopen_click(self):
+        try:
+            self.reopen_review("")
+        except (ValueError, sqlite3.Error) as error:
+            self.notice.configure(text=str(error))
+
+    def reopen_review(self, text):
+        """任务已结束但豆包后来交了活：用这段回复重开本轮审阅。"""
+        task = self.actual_task()
+        if (task or {}).get("state") not in TERMINAL:
+            raise ValueError("任务还没结束，直接核对回复即可")
+        body = (text or "").strip() or self.incoming.get("1.0", "end-1c").strip()
+        if not body:
+            raise ValueError(f"请先粘贴{executor_name(task['config'])}这一轮的完整回复")
+        self.relay.reopen(task, body)
+        self.set_text(self.incoming, "", True)
+        self.refresh()
+        self.notice.configure(text="已用这段回复重开审阅，草稿已生成，请核对附件后发送。")
+
+    def submit_supplement(self, text):
+        task = self.actual_task()
+        if (task or {}).get("state") != "cli_running":
+            raise ValueError(f"只有{executor_name(task['config'])}正在运行时才能补充信息")
+        executor = self.executor_for(task["config"])
+        if not executor.owns(task):
+            raise ValueError(f"当前程序没有持有这条 CLI 进程，请先到{executor_name(task['config'])}核对")
+        executor.supplement(task, text)
+        self.refresh()
+        self.notice.configure(text="补充信息已提交，CLI 已按同一会话续跑本轮。")
+
+    def supplement_cli(self):
+        task = self.actual_task()
+        if (task or {}).get("state") not in {"cli_running", "cli_unknown"}:
+            raise ValueError(f"只有{executor_name(task['config'])}正在运行或待核对的任务才能补充信息")
+        executor = self.executor_for(task["config"])
+        if task["state"] == "cli_running" and not executor.owns(task):
+            raise ValueError(f"当前程序没有持有这条 CLI 进程，请先到{executor_name(task['config'])}核对")
+        top = tk.Toplevel(self.root)
+        top.title("补充信息并续跑")
+        top.transient(self.root)
+        top.grab_set()
+        ttk.Label(top, wraplength=420, justify="left",
+                  text=(f"补充信息会停掉这一轮的 CLI，然后在同一{executor_name(task['config'])}会话里带着补充续跑。\n"
+                        "已经做完的部分可能重做，价值不高时先别用。"
+                        if task["state"] == "cli_running" else
+                        f"这一轮 CLI 已经失去跟踪，补充信息会直接在同一个{executor_name(task['config'])}会话里开一段续跑，"
+                        f"原来的进度以{executor_name(task['config'])}里的记录为准。")).pack(padx=12, pady=8, anchor="w")
+        text = tk.Text(top, width=56, height=12, wrap="word")
+        text.pack(padx=12, pady=4, fill="both", expand=True)
+        result = {"value": None}
+
+        def submit():
+            result["value"] = text.get("1.0", "end-1c").strip()
+            top.destroy()
+
+        actions = ttk.Frame(top)
+        actions.pack(padx=12, pady=8, fill="x")
+        ttk.Button(actions, text="补充并续跑", command=submit).pack(side="right")
+        ttk.Button(actions, text="取消", command=top.destroy).pack(side="right", padx=6)
+        text.focus_set()
+        self.root.wait_window(top)
+        if not result["value"]:
+            return
+        try:
+            executor.supplement(task, result["value"])
+        except (OSError, ValueError) as error:
+            messagebox.showerror("补充信息没提交", str(error), parent=self.root)
+            self.refresh()
+            return
+        self.refresh()
+        self.notice.configure(text="补充信息已提交，CLI 已按同一会话续跑本轮。")
 
     def resolve(self, sent, enable_auto=None):
         task = self.actual_task()
         draft = task["draft"]
         target = self.identify(task, draft["target"])
         if sent and self.relay.can_enable_auto(task) and enable_auto is None:
-            choice = ConfirmSentDialog(self.root, target, task["config"].get("cli")).result
+            choice = ConfirmSentDialog(self.root, target, task["config"].get("cli"), task["config"]).result
             if choice is None:
                 return
             enable_auto = choice
@@ -1145,32 +3192,42 @@ class App:
         task = self.actual_task()
         if task["state"] == "pending":
             return self.resolve(True)
-        if messagebox.askyesno("启用后续自动投递", auto_delivery_detail(task["config"].get("cli")), parent=self.root):
+        if messagebox.askyesno("启用后续自动投递", auto_delivery_detail(task["config"].get("cli"), task["config"]), parent=self.root):
             self.relay.enable_auto_delivery(task)
             self.reload_current_workflow()
             self.refresh(keep_draft=task["state"] == "draft")
 
     def control(self, action):
+        # 前端传 stop、旧代码只认 stopped：这类别名差异会让按钮静默失效，这里统一归一。
+        action = {"stop": "stopped", "cancel": "stopped", "pause": "pause"}.get(action, action)
         if self.task and self.task["state"] == "web_running" and action == "stopped":
             filling = (self.task.get("draft") or {}).get("web_mode") == "fill"
             if self.ask("中止或核对网页投递",
                         "确认关闭填充窗口并核对目标会话中的正文和附件？" if filling else
                         "确认结束本地投递并核对目标会话中的正文和附件？"):
-                self.web.cancel(self.actual_task(), "填充已中止，请核对 ChatGPT 网页里是否已有草稿" if filling else
-                                "网页投递已中止或未恢复，请在 ChatGPT 核对是否送达")
+                task = self.actual_task()
+                self.planner_for(task["config"]).cancel(
+                    task, "填充已中止，请核对网页里是否已有草稿" if filling else
+                    "网页投递已中止或未恢复，请在目标会话核对是否送达")
+                # 只把任务退成“待核对”等于没停：工作流还占着，看板上的卡也还绑着它。
+                self.relay.control(self.relay.get_task(task["id"]), "stopped")
                 self.refresh()
             return
         if self.task and self.task["state"] in {"cli_running", "cli_unknown"}:
+            task = self.actual_task()
+            executor = self.executor_for(task["config"])
             if action == "resume":
-                if self.task["id"] in self.dispatch.processes:
-                    raise ValueError("请先停止正在运行的豆包 CLI")
-                if self.ask("接管豆包结果", "确认已在豆包核对该任务，不确定的发送记录将保留。继续？"):
-                    self.dispatch.takeover(self.actual_task())
+                if executor.owns(task):
+                    raise ValueError("请先停止正在运行的本地 CLI")
+                if self.ask("接管本地执行结果", "确认已在执行端核对该任务，不确定的发送记录将保留。继续？"):
+                    executor.takeover(task)
                     self.refresh()
                 return
-            if action == "stopped" and self.task["id"] in self.dispatch.processes:
-                if self.ask("停止豆包 CLI", "中止当前本地 CLI 进程？如有远端执行，请到豆包核对。"):
-                    self.dispatch.cancel(self.actual_task(), "用户已停止豆包 CLI")
+            if action == "stopped" and executor.owns(task):
+                if self.ask("停止本地 CLI", "中止当前本地 CLI 进程？如有远端执行，请到执行端核对。"):
+                    executor.cancel(task, "用户已停止本地 CLI")
+                    # 进程停了不等于任务结束：这里把任务真正收口，卡片才能回到“待执行”。
+                    self.relay.control(self.relay.get_task(task["id"]), "stopped")
                     self.refresh()
                 return
         labels = {
@@ -1191,12 +3248,27 @@ class App:
             self.refresh()
 
     def extend(self, minutes=None):
+        task = self.actual_task()
         if minutes is None:
             minutes = simpledialog.askinteger("延长时限", "从现在起至少保留多少分钟？", minvalue=1,
                                               maxvalue=10080, parent=self.root)
         if minutes is not None:
-            self.relay.extend(self.actual_task(), minutes)
+            self.relay.extend(task, minutes)
             self.refresh()
+
+    def extend_resume(self, minutes=30):
+        """一条命令干完“延长 + 继续 + 清掉人工关注”，网页端只点一次。"""
+        task = self.actual_task()
+        if not task:
+            raise ValueError("当前没有正在进行的任务")
+        self.auto_fail.pop(task["id"], None)
+        self.auto_next[task["id"]] = 0
+        if task["state"] == "paused":
+            resumed = self.relay.extend_and_resume(task, minutes)
+        else:
+            resumed = self.relay.extend(task, minutes)
+        self.task = self.relay.clear_attention(resumed, mode="auto", step_manual=False)
+        self.refresh()
 
     def add_files(self):
         task = self.actual_task()
@@ -1340,25 +3412,32 @@ class App:
     def history_text(self, record):
         data = record["data"]
         moment = datetime.fromtimestamp(record["at"]).strftime("%Y-%m-%d %H:%M:%S")
-        side = NAMES.get(data.get("source") or data.get("target"), "")
+        side = data.get("source") or data.get("target") or ""
+        if side in {"planner", "executor"}:
+            config = (self.task or {}).get("config") or self.workflow or {}
+            side = planner_name(config) if side == "planner" else executor_name(config)
+        else:
+            side = ""
         label = event_title(record)
         detail = f"{moment}  {label}  {side}\n任务 {record['task']}"
         raw = data.get("raw") or data.get("text") or data.get("goal") or ""
-        files = "\n".join(f"{item['name']}  {item['sha256']}" for item in data.get("files", []))
+        files = "\n".join(
+            f"{item['name']}  {item['sha256']}" if isinstance(item, dict) else str(item)
+            for item in (data.get("files") or []))
         warnings = "\n".join(data.get("warnings", []))
         return "\n\n".join(part for part in [detail, data.get("reason", ""), raw, files, warnings] if part)
 
     def open_chatgpt(self):
         config = self.task["config"] if self.task and self.task["state"] not in TERMINAL else self.workflow
         if not config:
-            raise ValueError("请先保存 ChatGPT 私有会话地址")
+            raise ValueError(f"请先保存 {planner_name(config)} 私有会话地址")
         if not webbrowser.open(config["chatgpt"]):
             raise OSError("无法启动默认浏览器，请手动打开会话")
 
     def open_web_profile(self):
         config = self.task["config"] if self.task and self.task["state"] not in TERMINAL else self.workflow
-        self.web.open(config["chatgpt"] if config else "")
-        messagebox.showinfo("专用 ChatGPT 浏览器", "请在打开的 Chrome 窗口中登录 ChatGPT，完成后关闭该窗口。",
+        self.planner_for(config).open(config["chatgpt"] if config else "")
+        messagebox.showinfo(f"专用 {planner_name(config)} 浏览器", f"请在打开的 Chrome 窗口中登录 {planner_name(config)}，完成后关闭该窗口。",
                             parent=self.root)
 
     def open_doubao(self):
@@ -1375,24 +3454,93 @@ class App:
             messagebox.showinfo("导出完成", path)
 
     def close(self):
-        web_busy = bool(self.web.task_id or self.web.lingering
-                        or (self.web.process is not None and not self.web.setup))
-        if self.dispatch.processes or web_busy:
+        web_busy = self.planners.busy()
+        if self.executors.busy() or web_busy:
             if not messagebox.askyesno("退出中转工具",
-                                       "退出会关闭专用 ChatGPT 窗口，已填入但未发送的内容会丢失。继续？" if web_busy else
+                                       "退出会关闭专用浏览器窗口，已填入但未发送的内容会丢失。继续？" if web_busy else
                                        "退出会中止尚在运行的本地投递。继续？", parent=self.root):
                 return
             for task in self.relay.active_tasks():
-                if task["id"] in self.dispatch.processes:
-                    self.dispatch.cancel(task, "中转工具退出")
-                if task["id"] == self.web.task_id:
-                    self.web.cancel(task, "退出应用中止了网页投递，请核对是否已送达")
-            if self.web.task_id is None:
-                self.web.shutdown()
-        self.web.close_setup()
+                try:
+                    executor = self.executor_for(task["config"])
+                    planner = self.planner_for(task["config"])
+                except ValueError:
+                    continue
+                if executor.owns(task):
+                    executor.cancel(task, "中转工具退出")
+                if planner.owns(task):
+                    planner.cancel(task, "退出应用中止了网页投递，请核对是否已送达")
+            for planner in self.planners.all():
+                if not getattr(planner, "task_id", None):
+                    planner.shutdown()
+                planner.close_setup()
         if self.server:
             self.server.close()
         self.root.destroy()
+
+
+def ui_browser():
+    """装界面的浏览器：优先 Chrome，其次 Edge，都没有就交给系统默认打开。"""
+    for location in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(location)
+        if not base:
+            continue
+        candidate = Path(base) / "Google/Chrome/Application/chrome.exe"
+        if candidate.is_file():
+            return candidate
+        edge = Path(base) / "Microsoft/Edge/Application/msedge.exe"
+        if edge.is_file():
+            return edge
+    return None
+
+
+def open_window(profile, url):
+    chrome = ui_browser()
+    if chrome is None:
+        webbrowser.open(url)
+        return
+    Path(profile).mkdir(parents=True, exist_ok=True)
+    subprocess.Popen([str(chrome), f"--user-data-dir={profile}", "--app=" + url,
+                      "--window-size=1500,980", "--no-first-run", "--no-default-browser-check"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def reopen_running(directory, port):
+    """已经有一个在跑：把它的窗口叫回来就好，别拿一个“已经在运行”的框把人挡在外面。"""
+    import urllib.request
+
+    if not port:
+        return False
+    try:
+        token = (Path(directory) / "web-token.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    if not token:
+        return False
+    url = f"http://127.0.0.1:{port}/?k={token}"
+    try:
+        with urllib.request.urlopen(url, timeout=4):
+            pass
+    except OSError:
+        return False
+    open_window(Path(directory) / "ui-chrome", url)
+    return True
+
+
+def single_instance(directory):
+    """同一个数据目录只允许一个实例，避免两个窗口共用一个库互相打架。"""
+    import msvcrt
+
+    path = Path(directory) / "app.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    try:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        handle.close()
+        return None
+    return handle
 
 
 def main():
@@ -1402,18 +3550,36 @@ def main():
     parser.add_argument("--web-port", type=int, default=8799, help="网页端端口，0 表示随机")
     parser.add_argument("--web-host", default="0.0.0.0", help="网页端监听地址，只给自己用可填 127.0.0.1")
     parser.add_argument("--no-web", action="store_true", help="不启动网页端")
+    parser.add_argument("--ui", choices=["web", "tk"], default="web",
+                        help="web：桌面只留一个网页窗口（与手机同一套界面，默认）；tk：旧窗口")
     options = parser.parse_args()
+    lock = single_instance(options.data_dir)
+    if lock is None:
+        # 再点一次图标 = 想看到界面，不是想听一句“已经在运行”。
+        if reopen_running(options.data_dir, options.web_port):
+            return
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showwarning("已经在运行", "同一个数据目录只允许开一个「AI 协同中转」。\n"
+                                 "但没能连上它，请在任务管理器里结束 pythonw.exe 后重开。", parent=root)
+        root.destroy()
+        return
     root = tk.Tk()
     relay = Relay(options.data_dir)
     try:
-        if options.no_web:
-            App(root, relay, web_port=None)
-        else:
-            App(root, relay, options.web_host, options.web_port)
+        use_web_ui = options.ui == "web" and not options.no_web
+        app = App(root, relay, options.web_host, None if options.no_web else options.web_port,
+                  headless=use_web_ui)
+        if use_web_ui:
+            # 界面只有一套：桌面把网页装进 Chrome 应用窗口，手机打开同一个地址。
+            root.withdraw()
+            root.after(600, app.open_app_window)
         root.mainloop()
     finally:
         relay.db.close()
+        lock.close()
 
 
 if __name__ == "__main__":
     main()
+

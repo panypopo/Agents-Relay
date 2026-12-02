@@ -4,369 +4,261 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light">
-<title>AI 协同中转 · 网页端</title>
+<title>AI 协同中转</title>
 <style>
-  :root{
-    --bg:#f4f6f5; --card:#ffffff; --line:#e2e8e5; --ink:#16211d; --muted:#5d6f68;
-    --accent:#0b6b3a; --accent-soft:#e6f2ea; --danger:#a32a2a;
+  :root {
+    --ink: #1d2433; --sub: #6d7787; --line: #e3e7ee; --bg: #f4f6fa; --card: #fff;
+    --accent: #2f6df6; --accent-soft: #eaf1ff;
+    --backlog: #7c83df; --design: #5a91db; --ready: #e0a04c; --running: #51ad86;
+    --review: #da6b7a; --done: #8d96a8;
+    --radius: 14px;
   }
-  *{box-sizing:border-box}
-  body{margin:0 auto;max-width:900px;background:var(--bg);color:var(--ink);
-       font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-       padding:calc(env(safe-area-inset-top) + 10px) 12px calc(env(safe-area-inset-bottom) + 24px)}
-  header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:4px 2px 8px}
-  h1{font-size:18px;margin:0;letter-spacing:.5px}
-  .pill{font-size:12px;padding:4px 10px;border-radius:99px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
-  .pill.off{background:#fbe9e7;color:var(--danger)}
-  .meta{font-size:12px;color:var(--muted);margin-top:2px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0;
-        box-shadow:0 1px 2px rgba(16,32,24,.04)}
-  .card h2{font-size:13px;margin:0 0 9px;color:var(--muted);font-weight:600;letter-spacing:.5px}
-  select,textarea,input[type=text]{width:100%;font:inherit;color:inherit;background:#fbfcfb;
-        border:1px solid var(--line);border-radius:10px;padding:10px}
-  textarea{resize:vertical;line-height:1.6}
-  .row{display:flex;gap:8px;flex-wrap:wrap}
-  .row>*{flex:1 1 140px}
-  button{font:inherit;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:10px;
-         padding:11px 12px;min-height:44px;cursor:pointer}
-  button:disabled{opacity:.45;cursor:not-allowed}
-  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-  button.ghost{background:#fbfcfb}
-  button.danger{color:var(--danger);border-color:#efd0d0}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}
-  .thumb{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fbfcfb;position:relative;text-align:center}
-  .thumb img{display:block;width:100%;height:84px;object-fit:cover;background:#eef2f0}
-  .thumb .ext{display:flex;align-items:center;justify-content:center;height:84px;font-weight:700;color:var(--muted);letter-spacing:.5px}
-  .thumb .name{font-size:11px;padding:5px 6px;word-break:break-all;color:var(--muted)}
-  .thumb .del{position:absolute;top:4px;right:4px;min-height:26px;padding:2px 8px;font-size:12px;
-              border-radius:8px;background:#fff;color:var(--danger)}
-  .status{white-space:pre-wrap;font-size:13px;color:var(--muted)}
-  .notice{white-space:pre-wrap;font-size:13px;background:#fffaf0;border:1px solid #f0e2c8;
-          color:#6b4a12;border-radius:12px;padding:10px;margin:10px 0}
-  .notice:empty{display:none}
-  .history{list-style:none;margin:0;padding:0}
-  .history li{border-top:1px dashed var(--line);padding:10px 0;font-size:13px}
-  .history li:first-child{border-top:0}
-  .history .t{font-weight:600}
-  .history .d{color:var(--muted);font-size:12px}
-  details{margin-top:6px}
-  details pre{white-space:pre-wrap;font:12px/1.5 ui-monospace,Consolas,monospace;background:#f7f9f8;
-              border-radius:8px;padding:8px;max-height:260px;overflow:auto}
-  .foot{font-size:12px;color:var(--muted);text-align:center;margin-top:18px}
-  a.link{color:var(--accent);text-decoration:none;font-size:13px}
-  #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#16211d;color:#fff;
-         padding:10px 16px;border-radius:99px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .25s;z-index:9}
-  #toast.show{opacity:1}
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font: 14px/1.55 "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+    display: flex; flex-direction: column; height: 100%;
+  }
+  header.top {
+    position: sticky; top: 0; z-index: 20; background: rgba(255,255,255,.92);
+    backdrop-filter: blur(8px); border-bottom: 1px solid var(--line);
+    padding: 10px 16px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  .brand { font-weight: 700; font-size: 15px; letter-spacing: .3px; white-space: nowrap; }
+  .brand span { color: var(--accent); }
+  .grow { flex: 1 1 auto; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; background: var(--accent-soft);
+    color: var(--accent); border-radius: 999px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+    white-space: nowrap;
+  }
+  .pill.warn { background: #fff1f3; color: #b33b51; }
+  .pill.ok { background: #e8f6ef; color: #247454; }
+  .pill.mute { background: #f0f2f5; color: #6d7787; }
+  select, input, textarea, button { font: inherit; color: inherit; }
+  select, input[type=text], input[type=password], textarea {
+    width: 100%; background: #fff; border: 1px solid var(--line); border-radius: 10px;
+    padding: 9px 11px; outline: none;
+  }
+  textarea { resize: vertical; min-height: 90px; line-height: 1.5; }
+  select:focus, input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(47,109,246,.12); }
+  button {
+    background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 8px 13px;
+    cursor: pointer; font-weight: 600; font-size: 13px; transition: .15s;
+  }
+  button:hover { border-color: #c9d2e0; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.ok { background: #247454; border-color: #247454; color: #fff; }
+  button.danger { background: #fff1f3; border-color: #f3ccd3; color: #b33b51; }
+  button.ghost { background: transparent; border-color: transparent; color: var(--accent); padding: 6px 8px; }
+  button.sm { padding: 5px 9px; font-size: 12px; border-radius: 8px; }
+  nav.tabs {
+    display: flex; gap: 4px; padding: 8px 16px 0; background: #fff; border-bottom: 1px solid var(--line);
+    position: sticky; top: 53px; z-index: 19;
+  }
+  nav.tabs button {
+    border: none; background: none; border-radius: 0; padding: 10px 14px; color: var(--sub);
+    font-weight: 600; border-bottom: 2px solid transparent;
+  }
+  nav.tabs button.on { color: var(--accent); border-bottom-color: var(--accent); }
+  main { flex: 1 1 auto; overflow: auto; padding: 16px; }
+  .view { display: none; max-width: 1560px; margin: 0 auto; }
+  .view.on { display: block; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .muted { color: var(--sub); font-size: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
+  .card + .card { margin-top: 12px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  h3 { font-size: 12px; margin: 16px 0 8px; color: var(--sub); letter-spacing: .5px; }
+  .stat { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: var(--sub); }
+  .stat b { color: var(--ink); font-size: 13px; }
+  .board { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 8px; scroll-snap-type: x proximity; }
+  .col {
+    background: #eef1f6; border: 1px solid #e4e8ef; border-radius: 12px; padding: 8px;
+    min-width: 232px; flex: 1 1 0; scroll-snap-align: start;
+  }
+  .col > header {
+    display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700;
+    color: #465063; padding: 4px 4px 8px;
+  }
+  .col > header b { background: #dfe3e9; color: #586274; border-radius: 999px; padding: 0 7px; font-size: 11px; }
+  .col > header .dot { width: 7px; height: 7px; border-radius: 50%; }
+  .col-empty { color: #9aa3b1; font-size: 11px; text-align: center; padding: 12px 0; }
+  .col.empty { flex: 0 0 118px; min-width: 118px; }
+  .col.empty > header { flex-wrap: wrap; }
+  .bcard { background: #fff; border: 1px solid #e1e5ec; border-radius: 10px; padding: 9px 10px; margin-bottom: 7px; }
+  .bcard.blocked { border-color: #f0b8c2; box-shadow: inset 3px 0 0 #e0738a; }
+  .bcard .tags { display: flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700; }
+  .tag { border-radius: 5px; padding: 1px 5px; }
+  .tag.us { background: #f0efff; color: #5b59b8; }
+  .tag.sl { background: #eaf3ff; color: #3977bd; }
+  .tag.wf { background: #f0f2f5; color: #70798a; }
+  .tag.p0 { background: #fdecef; color: #b33b51; }
+  .tag.p1 { background: #fff2df; color: #a76320; }
+  .tag.p2 { background: #f0f2f5; color: #70798a; }
+  .bcard .id { margin-left: auto; color: #9aa3b2; font-size: 10px; font-family: Consolas, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 56%; }
+  .bcard .t { font-weight: 700; font-size: 12.5px; margin: 5px 0 4px; }
+  .bcard .m { font-size: 11px; color: #7a8495; }
+  .bcard .rel { font-size: 10.5px; color: #5b6a86; margin-top: 2px; display: flex; gap: 4px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bcard .why { margin-top: 6px; background: #fff1f3; color: #ad3c51; border-radius: 6px; padding: 4px 6px; font-size: 11px; }
+  .bcard .acts { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 7px; }
+  .bcard .wf { font-size: 10px; color: #98a1b1; }
+  .ex { display: inline-block; background: #eef2fb; color: #4a6fa8; border-radius: 4px;
+    padding: 0 4px; font-size: 9.5px; line-height: 14px; }
+  .bcard.done { opacity: .86; }
+  .bcard .prog { height: 4px; border-radius: 999px; background: #edf0f5; margin: 6px 0 4px; overflow: hidden; }
+  .bcard .prog i { display: block; height: 100%; background: #5c8ee6; }
+  .bcard.done .prog i { background: #4fa87a; }
+  .bcard .subs { margin-top: 7px; border-top: 1px dashed var(--line); padding-top: 6px; }
+  .sub { display: flex; align-items: center; gap: 6px; padding: 4px 0; font-size: 11px; }
+  .sub .sid { font-family: Consolas, monospace; color: #7c8798; flex: none; }
+  .sub .st { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #465063; }
+  .sub .sp { flex: none; font-size: 10px; border-radius: 5px; padding: 1px 5px; background: #f0f2f5; color: #6c7688; }
+  .sub .sp.design { background: #eef2fb; color: #4a6fa8; }
+  .sub .sp.ready { background: #fff6e6; color: #a4761f; }
+  .sub .sp.running { background: #e8f1ff; color: #2f6bb5; }
+  .sub .sp.review { background: #fdeef1; color: #b04357; }
+  .sub .sp.done { background: #eaf6ef; color: #2f7a51; }
+  .sub.blocked .st { color: #b04357; }
+  .filters { margin-top: 10px; gap: 8px; flex-wrap: nowrap; }
+  .filters input[type=search] { flex: 1 1 auto; max-width: 380px; min-width: 120px; padding: 7px 10px;
+    border: 1px solid var(--line); border-radius: 8px; font-size: 12px; background: #fff; }
+  .filters select { flex: 0 0 auto; width: auto; max-width: 220px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; background: #fff; }
+  @media (max-width: 700px) {
+    .filters { flex-wrap: nowrap; }
+    .filters input[type=search] { flex: 1 1 auto; min-width: 0; max-width: none; }
+    .filters select { flex: 0 0 auto; max-width: 132px; }
+  }
+  .flowstrip { display: flex; gap: 6px; overflow-x: auto; margin-top: 10px; padding-bottom: 2px; }
+  .flow { flex: none; display: flex; align-items: center; gap: 6px; background: #fff; border: 1px solid var(--line);
+    border-radius: 999px; padding: 5px 10px; font-size: 11px; color: #465063; cursor: pointer; }
+  .flow .dot { width: 6px; height: 6px; border-radius: 50%; }
+  .flow em { font-style: normal; color: #8b95a6; }
+  .flow.blocked { border-color: #f0b8c2; color: #a6394e; }
+  button.xs { font-size: 10px; padding: 2px 6px; border-radius: 6px; }
+  button.ghost.xs { background: #f6f8fb; border: 1px solid var(--line); color: #4a5464; }
+  button.ghost.xs.warn { background: #fff8ee; border-color: #f0cfa6; color: #a2621a; }
+  .col > header em { font-style: normal; font-size: 10px; color: #97a1b0; margin-left: 2px; }
+  .col > header em.over { color: #c04a60; }
+  .setup-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .setup-head .name { font-weight: 700; }
+  .q { margin: 8px 0; }
+  .q label { display: block; font-size: 12px; color: #465063; margin-bottom: 4px; }
+  .files { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+  .file { display: flex; align-items: center; gap: 8px; background: #f7f9fc; border: 1px solid var(--line); border-radius: 9px; padding: 6px 8px; font-size: 12px; }
+  .file img { width: 34px; height: 34px; object-fit: cover; border-radius: 6px; }
+  .file .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hist { list-style: none; margin: 0; padding: 0; }
+  .hist li { padding: 8px 0; border-bottom: 1px dashed var(--line); font-size: 12px; }
+  .hist li:last-child { border-bottom: none; }
+  .hist .h { font-weight: 700; }
+  pre.latest { white-space: pre-wrap; word-break: break-word; background: #f7f9fc; border: 1px solid var(--line); border-radius: 10px; padding: 10px; font-size: 12px; max-height: 260px; overflow: auto; margin: 0; }
+  .notice { border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; font-size: 13px; }
+  .notice.warn { background: #fff7e8; border: 1px solid #f6dfb5; color: #8a5a13; }
+  .notice.err { background: #fff1f3; border: 1px solid #f3ccd3; color: #a33448; }
+  .notice.ok { background: #eefaf3; border: 1px solid #c6e9d7; color: #1f6b4a; }
+  .logbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .logbar b { font-size: 15px; }
+  .logpane {
+    height: calc(100vh - 250px); min-height: 300px; overflow: auto; background: #fbfcfe;
+    border: 1px solid var(--line); border-radius: 10px; padding: 6px 9px;
+    font: 12px/1.72 Consolas, "Cascadia Mono", "PingFang SC", monospace;
+  }
+  .lrow { display: flex; gap: 8px; padding: 3px 2px; border-bottom: 1px dashed #eef1f6; align-items: baseline; }
+  .lrow:last-child { border-bottom: none; }
+  .lrow .lt { flex: none; color: #9aa3b2; }
+  .lrow .lk {
+    flex: none; min-width: 64px; text-align: center; border-radius: 5px; padding: 0 5px;
+    font-size: 11px; background: #eef1f6; color: #5b6676;
+  }
+  .lrow .lsrc { flex: none; color: #7c8494; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lrow .lx { flex: 1 1 auto; min-width: 0; color: #2b3342; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  .lrow.open { display: block; background: #f2f6ff; border-radius: 6px; padding: 5px 4px; }
+  .lrow.open .lx { display: block; margin-top: 3px; white-space: pre-wrap; word-break: break-word; }
+  .lrow.e-attention .lk { background: #fff1f3; color: #b33b51; }
+  .lrow.e-attention .lx { color: #a33448; font-weight: 700; }
+  .lrow.e-web_problem .lk, .lrow.e-cli_problem .lk { background: #fff1f3; color: #b33b51; }
+  .lrow.e-sent .lk, .lrow.e-web_started .lk, .lrow.e-cli_started .lk { background: #eaf1ff; color: #2f6df6; }
+  .lrow.e-captured .lk, .lrow.e-accepted .lk { background: #e8f6ef; color: #247454; }
+  .lrow.e-stopped .lk, .lrow.e-paused .lk, .lrow.e-skipped .lk { background: #fff2df; color: #a76320; }
+  .lrow.e-intervened .lk { background: #f0efff; color: #5b59b8; }
+  @media (max-width: 760px) {
+    .logpane { height: calc(100vh - 280px); padding: 4px 6px; }
+    .lrow { display: block; padding: 5px 2px; }
+    .lrow .lt { margin-right: 6px; }
+    .lrow .lk { min-width: 0; margin-right: 6px; }
+    .lrow .lsrc { display: inline-block; max-width: 58%; margin-right: 4px; }
+    .lrow .lx { display: block; margin-top: 1px; }
+  }
+  #toast {
+    position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(12px);
+    background: #1d2433; color: #fff; padding: 9px 16px; border-radius: 999px; font-size: 13px;
+    opacity: 0; pointer-events: none; transition: .2s; z-index: 60; max-width: 86vw; text-align: center;
+  }
+  #toast.on { opacity: 1; transform: translateX(-50%); }
+  @media (max-width: 760px) {
+    header.top { padding: 8px 12px; gap: 8px; flex-wrap: nowrap; }
+    header.top .brand { font-size: 14px; }
+    header.top #wf { min-width: 0; flex: 1 1 auto; }
+    header.top .pill { padding: 3px 8px; font-size: 11px; }
+    nav.tabs { display: none; }
+    main { padding: 10px 10px 78px; }
+    .grid2 { grid-template-columns: 1fr; }
+    .col { min-width: 78vw; flex: 0 0 auto; }
+    nav.bottom {
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: flex;
+      background: rgba(255,255,255,.96); backdrop-filter: blur(10px); border-top: 1px solid var(--line);
+      padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+    }
+    nav.bottom button {
+      flex: 1; border: none; background: none; padding: 8px 2px; font-size: 11px; color: var(--sub);
+      display: flex; flex-direction: column; gap: 3px; align-items: center; border-radius: 10px;
+    }
+    nav.bottom button.on { color: var(--accent); background: var(--accent-soft); }
+    nav.bottom button span { font-size: 17px; line-height: 1; }
+  }
+  @media (min-width: 761px) { nav.bottom { display: none; } }
 </style>
 </head>
 <body>
-<header>
-  <div>
-    <h1 id="wfname">AI 协同中转</h1>
-    <div class="meta" id="taskline">正在连接桌面端…</div>
-  </div>
-  <span class="pill" id="state">连接中</span>
+<header class="top">
+  <div class="brand">AI <span>协同中转</span></div>
+  <select id="wf" style="width:auto;min-width:150px" title="切换当前工作流"></select>
+  <div class="grow"></div>
+  <span class="pill mute" id="link">连接中</span>
+  <span class="pill" id="modePill">手动</span>
 </header>
 
-<div class="card">
-  <h2>工作流</h2>
-  <select id="workflows"></select>
-  <div class="row" style="margin-top:10px">
-    <button class="ghost" id="linkChatgpt" disabled>打开绑定的 ChatGPT</button>
-    <button class="ghost" id="exportZip">导出执行记录 ZIP</button>
-  </div>
-</div>
+<nav class="tabs">
+  <button data-tab="board" class="on">看板</button>
+  <button data-tab="setup">立项</button>
+  <button data-tab="task">任务</button>
+  <button data-tab="log">日志</button>
+  <button data-tab="more">更多</button>
+</nav>
 
-<div class="card">
-  <h2>状态</h2>
-  <div class="status" id="status">—</div>
-</div>
+<main>
+  <section class="view on" id="view-board"></section>
+  <section class="view" id="view-setup"></section>
+  <section class="view" id="view-task"></section>
+  <section class="view" id="view-log"></section>
+  <section class="view" id="view-more"></section>
+</main>
 
-<div class="notice" id="notice"></div>
+<nav class="bottom">
+  <button data-tab="board" class="on"><span>▦</span>看板</button>
+  <button data-tab="setup"><span>✦</span>立项</button>
+  <button data-tab="task"><span>◎</span>任务</button>
+  <button data-tab="log"><span>≡</span>日志</button>
+  <button data-tab="more"><span>⋯</span>更多</button>
+</nav>
 
-<div class="card">
-  <h2>操作</h2>
-  <div class="row" id="actions"></div>
-</div>
-
-<div class="card">
-  <h2>发送草稿 <span id="draftTarget" class="meta"></span></h2>
-  <textarea id="draft" rows="8" placeholder="草稿正文"></textarea>
-  <div class="row" style="margin-top:10px">
-    <button class="primary" id="saveDraft">保存正文</button>
-  </div>
-</div>
-
-<div class="card">
-  <h2>附件 <span id="fileCount" class="meta"></span></h2>
-  <div class="grid" id="files"></div>
-  <div class="row" style="margin-top:10px">
-    <label class="ghost" style="display:flex;align-items:center;justify-content:center;border:1px dashed var(--line);
-           border-radius:10px;min-height:44px;cursor:pointer;background:#fbfcfb">
-      选择文件上传到草稿
-      <input type="file" id="upload" multiple hidden>
-    </label>
-  </div>
-</div>
-
-<div class="card" id="incomingCard" style="display:none">
-  <h2>粘贴完整回复</h2>
-  <textarea id="incoming" rows="6" placeholder="把来源会话的完整回复粘进来"></textarea>
-  <div class="row" style="margin-top:10px">
-    <button class="primary" id="capture">核对来源并导入</button>
-  </div>
-</div>
-
-<div class="card">
-  <h2>执行记录</h2>
-  <ul class="history" id="history"><li class="d">暂无记录</li></ul>
-</div>
-
-<details class="card">
-  <summary style="cursor:pointer;color:var(--muted);font-size:13px">两端原文（只读）</summary>
-  <h2 style="margin-top:10px">ChatGPT 原文</h2>
-  <pre id="latestPlanner" style="white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto"></pre>
-  <h2>豆包原文</h2>
-  <pre id="latestExecutor" style="white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto"></pre>
-</details>
-
-<div class="foot">
-  <a class="link" href="/?k=" id="reload">刷新</a> · 数据只在本机中转工具里
-</div>
 <div id="toast"></div>
-
-<script>
-const KEY = new URLSearchParams(location.search).get('k') || '';
-const $ = id => document.getElementById(id);
-let state = null, dirtyDraft = false, dirtyIn = false, busy = false;
-
-function esc(text){
-  return String(text ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-}
-function toast(text){
-  const box = $('toast');
-  box.textContent = text;
-  box.classList.add('show');
-  clearTimeout(box.dataset.timer);
-  box.dataset.timer = setTimeout(() => box.classList.remove('show'), 2600);
-}
-function withKey(path){
-  if (String(path).startsWith('data:') || String(path).startsWith('http')) return path;
-  return path + (path.includes('?') ? '&' : '?') + 'k=' + encodeURIComponent(KEY);
-}
-async function api(path, body){
-  const options = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {};
-  const response = await fetch(withKey(path), options);
-  const data = await response.json().catch(() => ({ok:false, error:'响应不是 JSON'}));
-  if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
-  return data;
-}
-async function load(){
-  try{
-    const result = await api('/state');
-    apply(result.state || result);
-    $('state').classList.remove('off');
-  }catch(error){
-    $('state').textContent = '桌面端离线';
-    $('state').classList.add('off');
-  }
-}
-async function act(cmd, payload = {}, confirmText, okText, onOk){
-  if (confirmText && !confirm(confirmText)) return;
-  if (busy) return;
-  busy = true;
-  try{
-    const result = await api('/act', {cmd, payload});
-    if (result.state) apply(result.state);
-    if (!result.ok) toast(result.error || '操作失败');
-    else {
-      if (onOk) onOk();
-      if (okText) toast(okText);
-    }
-  }catch(error){
-    toast(error.message || '操作失败');
-  }finally{
-    busy = false;
-  }
-}
-
-const ORDER = ['planner','executor','copy','fill','send','sendcli','enablecli','sent','unsent','partial',
-               'pause','resume','extend','manual','skip','accept','stop','gather'];
-const HANDLERS = {
-  planner: () => {
-    let goal = '';
-    if (state.workflow && state.workflow.mode === 'guided'){
-      const answer = prompt('本轮给 ChatGPT 的目标（留空则沿用已存目标）', '');
-      if (answer === null) return;
-      goal = answer;
-    }
-    act('start', {source:'planner', goal});
-  },
-  executor: () => act('start', {source:'executor'}),
-  copy: () => act('copy', {}, '按当前设置发送或复制到目标会话？'),
-  fill: () => act('fill', {}, '把正文和附件填进专用 Chrome，不自动发送。继续？'),
-  send: () => act('send', {}, '会在专用 Chrome 里填好后直接点发送，发出后撤不回。继续？'),
-  sendcli: () => act('sendcli', {}, '会把当前草稿和附件直接发到豆包 CLI 会话，发出后撤不回。继续？'),
-  enablecli: () => act('enablecli', {}, '此任务之前被接管为手动中转，豆包 CLI 已停用。恢复后可由网页直接发给豆包，确认？'),
-  save: () => act('draft', {text:$('draft').value}),
-  sent: () => act('resolve', {sent:true}, '确认正文和全部附件已经在目标会话发出？'),
-  unsent: () => act('resolve', {sent:false}, '确认目标会话里正文和附件都还没发出？'),
-  partial: () => act('partial', {}, '确认只有部分内容送达，并停止本地任务？'),
-  pause: () => act('control', {action:'pause'}),
-  resume: () => act('control', {action:'resume'}),
-  extend: () => {
-    const minutes = prompt('从现在起至少保留多少分钟？', '60');
-    if (minutes) act('extend', {minutes});
-  },
-  manual: () => act('control', {action:'manual'}, '接管后按原文生成草稿，继续？'),
-  skip: () => act('control', {action:'skip'}, '跳过本轮执行结果？'),
-  accept: () => act('control', {action:'accepted'}, '确认本轮验收通过？'),
-  stop: () => act('control', {action:'stopped'}, '停止本地任务？远端操作请到对应应用处理。'),
-  gather: () => act('gather', {}, '把全部附件汇总到同一个目录，并在桌面打开？'),
-};
-
-function render(){
-  if (!state) return;
-  const workflow = state.workflow || {};
-  $('wfname').textContent = workflow.name || 'AI 协同中转';
-  const task = state.task;
-  $('taskline').textContent = task ? ('第 ' + task.round + ' 轮 · 任务 ' + String(task.id).slice(0,8)) : '暂无任务';
-  $('state').textContent = state.state_text || '暂无任务';
-  $('state').classList.toggle('off', !task || ['stopped','accepted','failed'].includes(state.state));
-
-  const select = $('workflows');
-  const ids = (state.workflows || []).map(item => item.id).join(',');
-  if (select.dataset.ids !== ids){
-    select.innerHTML = (state.workflows || []).map(item =>
-      '<option value="' + esc(item.id) + '">' + esc(item.name) + '</option>').join('');
-    select.dataset.ids = ids;
-  }
-  if (workflow.id) select.value = workflow.id;
-
-  $('status').textContent = state.status || '—';
-  $('notice').textContent = state.notice || '';
-
-  const buttons = state.buttons || {};
-  const labels = state.labels || {};
-  const actions = $('actions');
-  const keys = ORDER.filter(key => labels[key]);
-  actions.dataset.keys = keys.join(',');
-  keys.forEach(key => {
-    let element = actions.querySelector('[data-key="' + key + '"]');
-    if (!element){
-      element = document.createElement('button');
-      element.dataset.key = key;
-      element.addEventListener('click', () => HANDLERS[key] && HANDLERS[key]());
-      actions.appendChild(element);
-    }
-    element.textContent = labels[key];
-    element.disabled = !buttons[key];
-    element.className = key === 'copy' || key === 'fill' ? 'primary' : (key === 'stop' ? 'danger' : 'ghost');
-  });
-
-  const draft = state.draft || {};
-  const field = $('draft');
-  field.readOnly = state.state !== 'draft';
-  if (!dirtyDraft && document.activeElement !== field) field.value = draft.text || '';
-  $('draftTarget').textContent = draft.target ? ('发往 ' + (draft.target === 'planner' ? 'ChatGPT' : '豆包')) : '';
-
-  const files = draft.files || [];
-  $('fileCount').textContent = files.length ? files.length + ' 项' : '暂无';
-  const canRemove = state.state === 'draft';
-  $('files').innerHTML = files.map(file => {
-    const media = file.image
-      ? '<img loading="lazy" src="' + withKey(file.url) + '" alt="' + esc(file.name) + '">'
-      : '<div class="ext">' + esc((file.name.split('.').pop() || 'FILE').toUpperCase().slice(0,6)) + '</div>';
-    return '<div class="thumb"><a href="' + withKey(file.url) + '" target="_blank" rel="noreferrer">' + media + '</a>' +
-      '<div class="name">' + esc(file.name) + '</div>' +
-      (canRemove ? '<button class="del" data-sha="' + esc(file.sha256) + '">移除</button>' : '') + '</div>';
-  }).join('') || '<div class="meta">还没有附件</div>';
-  $('files').querySelectorAll('.del').forEach(button => {
-    button.addEventListener('click', () => act('remove', {sha256:button.dataset.sha}, '从草稿里移除这个附件？'));
-  });
-
-  const incoming = state.incoming || {};
-  $('incomingCard').style.display = incoming.enabled ? '' : 'none';
-  if (!dirtyIn && document.activeElement !== $('incoming')) $('incoming').value = incoming.text || '';
-
-$('linkChatgpt').disabled = !(state.config && state.config.chatgpt);
-  $('linkChatgpt').onclick = () => { if (state.config && state.config.chatgpt) window.open(state.config.chatgpt, '_blank'); };
-
-  const history = state.history || [];
-  $('history').innerHTML = history.length ? history.map(item =>
-    '<li><div class="t">' + esc(item.title) + '</div>' +
-    '<div class="d">' + esc(item.at) + ' · 任务 ' + esc(item.task) + (item.round ? ' · 第 ' + esc(item.round) + ' 轮' : '') + '</div>' +
-    '<details><summary>查看详情</summary><pre>' + esc(item.detail) + '</pre></details></li>'
-  ).join('') : '<li class="d">暂无记录</li>';
-
-  $('latestPlanner').textContent = (state.latest && state.latest.planner) || '（暂无）';
-  $('latestExecutor').textContent = (state.latest && state.latest.executor) || '（暂无）';
-}
-
-function apply(next){
-  if (!next) return;
-  state = next;
-  render();
-}
-
-$('workflows').addEventListener('change', event => act('select', {id:event.target.value}));
-$('saveDraft').addEventListener('click', () => {
-  act('draft', {text:$('draft').value}, undefined, '草稿已保存', () => { dirtyDraft = false; });
-});
-$('draft').addEventListener('input', () => dirtyDraft = true);
-$('incoming').addEventListener('input', () => dirtyIn = true);
-$('capture').addEventListener('click', () => {
-  dirtyIn = false;
-  act('capture', {text:$('incoming').value}, '确认这就是来源会话的当前完整回复？');
-});
-$('upload').addEventListener('change', async event => {
-  const files = [...event.target.files];
-  event.target.value = '';
-  for (const file of files){
-    if (busy){ toast('上一个操作还没完成'); return; }
-    busy = true;
-    try{
-      const data = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-      const result = await api('/act', {cmd:'upload', payload:{name:file.name, data}});
-      if (result.state) apply(result.state);
-      if (!result.ok) toast(result.error || ('上传失败：' + file.name));
-    }catch(error){
-      toast(error.message || ('上传失败：' + file.name));
-    }finally{
-      busy = false;
-    }
-  }
-});
-
-$('exportZip').addEventListener('click', async () => {
-  if (busy) return;
-  busy = true;
-  try{
-    const result = await api('/act', {cmd:'export', payload:{}});
-    if (!result.ok){ toast(result.error || '导出失败'); return; }
-    const bytes = Uint8Array.from(atob(result.data.data), c => c.charCodeAt(0));
-    const blob = new Blob([bytes], {type:'application/zip'});
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = result.data.name || 'relay-records.zip';
-    link.click();
-    URL.revokeObjectURL(link.href);
-  }catch(error){
-    toast(error.message || '导出失败');
-  }finally{
-    busy = false;
-  }
-});
-
-load();
-$('reload').href = withKey('/');
-setInterval(() => { if (!busy && !document.hidden) load(); }, 3000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
-</script>
+<script src="/app.js"></script>
 </body>
 </html>

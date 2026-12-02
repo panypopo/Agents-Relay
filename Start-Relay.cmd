@@ -1,9 +1,6 @@
 @echo off
 setlocal
-where python.exe >nul 2>&1
-if not errorlevel 1 (
-    python.exe "%~dp0app.py" %*
-) else (
-    py.exe -3 "%~dp0app.py" %*
-)
-if errorlevel 1 pause
+set "PY=C:\programdata\miniconda3\pythonw.exe"
+if not exist "%PY%" set "PY=C:\programdata\miniconda3\python.exe"
+if not exist "%PY%" set "PY=python.exe"
+start "" "%PY%" "%~dp0app.py" %*

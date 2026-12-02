@@ -1,17 +1,27 @@
 import hashlib
 import io
 import json
+import os
+import sqlite3
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
+import antigravity_cli
 import doubao_cli
+import opencode_cli
+import maintenance
 import relay_protocol as protocol
+import runtime
+from adapters import ExecutorAdapter, PlannerAdapter
 from chatgpt_web import ChatGPTWeb
-from cli_dispatch import DoubaoDispatch
-from relay import AttachmentOutsideRoots, Relay, valid_link
+from cli_dispatch import AntigravityDispatch, DoubaoDispatch, OpencodeDispatch
+from relay import AttachmentOutsideRoots, Relay, transition_ok, valid_link
 
 
 class RelayTests(unittest.TestCase):
@@ -52,6 +62,261 @@ class RelayTests(unittest.TestCase):
     def plan_ready(self):
         return self.send(self.relay.start(self.config, "只处理测试文本"))
 
+    def test_terminal_task_cannot_revive(self):
+        stopped = self.relay._change(self.plan_ready(), "stopped", {}, state="stopped")
+        self.assertEqual(stopped["state"], "stopped")
+        with self.assertRaises(ValueError):
+            self.relay._change(stopped, "resumed", {}, state="planning")
+
+    def test_needs_human_covers_the_four_markers(self):
+        from relay import needs_human
+        self.assertFalse(needs_human({"state": "planning"}))
+        self.assertTrue(needs_human({"state": "paused"}))
+        self.assertTrue(needs_human({"state": "cli_unknown"}))
+        self.assertTrue(needs_human({"state": "planning", "manual_attention": True}))
+        self.assertTrue(needs_human({"state": "draft", "step_manual": True}))
+
+    def test_story_archivable_when_all_slices_done(self):
+        self.relay.save_item(self.config["id"], {"id": "US-01", "type": "story",
+                                                 "title": "矿区改造", "status": "backlog"})
+        self.relay.save_item(self.config["id"], {"id": "SL-01", "type": "slice", "title": "实现 1",
+                                                 "parent": "US-01", "status": "done", "priority": "P0"})
+        board = self.relay.board(self.config["id"])
+        story = next(c for col in board["columns"] for c in col["cards"] if c["id"] == "US-01")
+        self.assertTrue(story["archivable"])
+        self.assertEqual((story["children"], story["children_done"]), (1, 1))
+        # 切片不再单独占列，挂在故事卡下面，父卡停在哪一列由子切片汇总。
+        self.assertFalse(any(c["id"] == "SL-01" for col in board["columns"] for c in col["cards"]))
+        self.assertEqual([(s["id"], s["status"]) for s in story["slices"]], [("SL-01", "done")])
+        self.assertEqual(story["status"], "done")
+        self.assertEqual(self.relay.archive_done(self.config["id"]), 1)
+        after = self.relay.board(self.config["id"])
+        self.assertFalse(any(c["id"] == "US-01" for col in after["columns"] for c in col["cards"]))
+        self.assertEqual(after["archived"], 1)
+
+    def test_intervention_restarts_the_round_clock(self):
+        """介入生成的是一份新草稿，时钟要从此刻重算，不能刚生成就被判超时。"""
+        task = self.plan_ready()
+        stale = self.relay._change(task, "aged", {}, round_at=time.time() - 6 * 3600)
+        self.assertIn("时限", self.relay.timeout(stale))
+        fresh = self.relay.intervene(stale, "修改范围可以扩展")
+        self.assertEqual(fresh["state"], "draft")
+        self.assertEqual(fresh["draft"]["target"], "planner")
+        self.assertEqual(self.relay.timeout(fresh), "")
+        # 新草稿是新的一次机会：上一段的“自动续跑次数”不能带过来，否则一生成就直接交人。
+        self.assertEqual(fresh.get("auto_resume") or 0, 0)
+
+    def test_resume_after_timeout_extends_instead_of_refusing(self):
+        """点“继续”不该弹“请先延长时限”：流程自己续上再跑，人只点一次。"""
+        task = self.plan_ready()
+        paused = self.relay._hold(self.relay._change(task, "aged", {}, round_at=time.time() - 6 * 3600),
+                                  "达到单轮时限")
+        self.assertIn("时限", self.relay.timeout(paused, include_paused=True))
+        resumed = self.relay.control(paused, "resume")
+        self.assertNotEqual(resumed["state"], "paused")
+        self.assertEqual(self.relay.timeout(resumed, include_paused=True), "")
+        self.assertIn("renewed", [event["kind"] for event in self.relay.events(task["id"])])
+
+    def test_time_can_be_extended_before_hitting_the_wall(self):
+        """正在跑的时候也能先加时间，别逼人等它撞墙。"""
+        task = self.plan_ready()
+        before = self.relay.deadline(task)["round_left"]
+        extended = self.relay.extend(task, 45)
+        self.assertGreater(self.relay.deadline(extended)["round_left"], before)
+        self.assertEqual(extended["state"], task["state"])
+        self.assertFalse(self.relay.deadline(extended)["over"])
+
+    def test_one_click_extend_and_resume(self):
+        task = self.plan_ready()
+        paused = self.relay._hold(self.relay._change(task, "aged", {}, round_at=time.time() - 6 * 3600),
+                                  "达到单轮时限")
+        back = self.relay.extend_and_resume(paused, 30)
+        self.assertNotEqual(back["state"], "paused")
+        self.assertEqual(self.relay.timeout(back, include_paused=True), "")
+
+    def test_planner_stop_parks_the_card_for_a_decision(self):
+        """ChatGPT 判 STOP 是内容结论：卡停在「待验收」并挂起，绝不能被记成已完成。"""
+        self.relay.save_item(self.config["id"], {"id": "US-01", "type": "story",
+                                                 "title": "统一风源", "status": "backlog"})
+        self.relay.save_item(self.config["id"], {"id": "SL-01", "type": "slice", "title": "实现 1",
+                                                 "parent": "US-01", "status": "ready"})
+        task = self.send(self.relay.start(self.config, "STOP 测试", "planner", "SL-01"))
+        task = self.relay.capture(task, self.plan(task, "EXECUTE", "去改草"), "planner")
+        task = self.send(task)
+        task = self.relay.capture(task, self.result(task), "executor")
+        task = self.send(task)
+        self.assertEqual(task["state"], "reviewing")
+
+        task = self.relay.capture(task, self.plan(task, "STOP"), "planner")
+        self.assertEqual(task["state"], "stopped")
+        card = self.relay.get_item("SL-01")
+        self.assertNotEqual(card["status"], "done")
+        self.assertEqual(card["status"], "review")
+        self.assertTrue(card["blocked"])
+        self.assertIn("STOP", card["blocked_reason"])
+        # 挂起的卡不能被自动链当成“下一件活”抓起来重跑。
+        self.assertIsNone(self.relay.next_auto_item(self.config["id"]))
+
+    def test_stop_hands_the_decision_back_to_planner(self):
+        """STOP 之后不是流程收尾：把证据原样送回，请 ChatGPT 自己定返工/降标/拆卡。"""
+        self.relay.save_item(self.config["id"], {"id": "US-01", "type": "story",
+                                                 "title": "统一风源", "status": "backlog"})
+        self.relay.save_item(self.config["id"], {"id": "SL-01", "type": "slice", "title": "实现 1",
+                                                 "parent": "US-01", "status": "ready"})
+        task = self.send(self.relay.start(self.config, "STOP 测试", "planner", "SL-01"))
+        task = self.relay.capture(task, self.plan(task, "EXECUTE", "去改草"), "planner")
+        task = self.send(task)
+        task = self.relay.capture(task, self.result(task), "executor")
+        task = self.send(task)
+        task = self.relay.capture(task, self.plan(task, "STOP"), "planner")
+        self.assertEqual(task["state"], "stopped")
+
+        self.assertEqual([item["id"] for item in self.relay.stop_pending()], [task["id"]])
+        opened = self.relay.reopen_after_stop(self.relay.get_task(task["id"]))
+        # 回到“等 ChatGPT 给方向”，草稿是发给 planner 的，且带着这一轮的执行原文。
+        self.assertEqual((opened["state"], opened["draft"]["target"]), ("draft", "planner"))
+        self.assertIn("STOP", opened["draft"]["text"])
+        self.assertIn("已核对", opened["draft"]["text"])
+        self.assertGreaterEqual(opened["config"]["rounds"], opened["round"] + 1)
+        self.assertEqual(opened["stop_reopens"], 1)
+        # 它要是再说 REWORK，这一轮必须有轮次可用，不能被上限当场挡死。
+        allowed = self.relay.capture(self.send(opened), self.plan(opened, "REWORK", "只要求近丛", 2), "planner")
+        self.assertEqual((allowed["state"], allowed["round"], allowed["draft"]["target"]),
+                         ("draft", 2, "executor"))
+        # 裁决次数用完就交给人工，不无限自问自答。
+        again = self.relay._change(self.relay.get_task(task["id"]), "stop", {}, state="stopped",
+                                   reason="ChatGPT 判 STOP（未通过）", stop_reopens=2)
+        with self.assertRaises(ValueError):
+            self.relay.reopen_after_stop(again)
+
+    def test_user_can_intervene_into_a_stuck_task(self):
+        task = self.relay.control(self.plan_ready(), "pause")
+        self.assertEqual(task["state"], "paused")
+        updated = self.relay.intervene(task, "允许改 mine.tscn，不再只改 mine.json")
+        self.assertEqual(updated["state"], "draft")
+        self.assertEqual(updated["draft"]["target"], "planner")
+        self.assertIn("mine.tscn", updated["draft"]["text"])
+        self.assertFalse(updated["manual_attention"])
+        self.assertEqual(len(updated["notes"]), 1)
+        with self.assertRaises(ValueError):
+            self.relay.intervene(updated, "   ")
+        # 介入草稿发出去不能炸成 KeyError：要落到“等 ChatGPT 回话”的状态。
+        sent = self.send(updated)
+        self.assertEqual(sent["state"], "reviewing")
+        with self.assertRaises(ValueError):
+            self.relay.intervene(self.relay.control(sent, "stopped"), "再来一次")
+
+    def test_intervene_draft_sent_from_the_web_lands_in_review(self):
+        task = self.relay.intervene(self.relay.control(self.plan_ready(), "pause"), "放宽可改文件")
+        queued = self.relay.fill_ready(task)
+        self.assertEqual(queued["state"], "web_running")
+        sent = self.relay.web_result(queued, "sent", "")
+        self.assertEqual(sent["state"], "reviewing")
+        # 网页里发出去的工作草稿也得能落到执行中，否则整条网页通道只有“送规划”一种能走。
+        self.assertTrue(transition_ok("web_running", "executing"))
+
+    def test_stopping_a_task_waiting_on_the_web_releases_its_card(self):
+        task = self.relay.fill_ready(self.relay.start(self.config, "填草稿"))
+        self.assertEqual(task["state"], "web_running")
+        self.relay.save_item(self.config["id"], {"id": "SL-02", "type": "slice", "title": "实现 2",
+                                                 "parent": "US-01", "status": "running",
+                                                 "task_id": task["id"]})
+        stopped = self.relay.control(task, "stopped")
+        self.assertEqual(stopped["state"], "stopped")
+        card = self.relay.get_item("SL-02")
+        self.assertFalse(card.get("task_id"))
+        self.assertEqual(card["status"], "ready")
+        # 排队待核对、豆包状态不明这两种半截状态也必须停得掉，否则工作流会被一直占住。
+        pending = self.relay.copy_ready(self.relay.start(self.config, "待核对"))
+        self.assertEqual(self.relay.control(pending, "stopped")["state"], "stopped")
+
+    def test_stopping_a_paused_task_releases_its_card(self):
+        task = self.relay.control(self.plan_ready(), "pause")
+        self.relay.save_item(self.config["id"], {"id": "SL-01", "type": "slice", "title": "实现 1",
+                                                 "parent": "US-01", "status": "running",
+                                                 "task_id": task["id"]})
+        stopped = self.relay.control(task, "stopped")
+        self.assertEqual(stopped["state"], "stopped")
+        card = self.relay.get_item("SL-01")
+        self.assertFalse(card.get("task_id"))
+        self.assertEqual(card["status"], "ready")
+
+    def test_paused_task_returns_its_card_to_ready(self):
+        item = {"id": "SL-01", "type": "slice", "parent": "US-01",
+                "status": "running", "task_id": "t1"}
+        self.assertEqual(self.relay._item_status(item, {"id": "t1", "item_id": "SL-01",
+                                                        "state": "paused"}), "ready")
+
+    def test_review_card_can_be_sent_back_and_detaches_dead_task(self):
+        self.relay.save_item(self.config["id"], {"id": "US-01", "type": "story",
+                                                 "title": "矿区改造", "status": "backlog"})
+        self.relay.save_item(self.config["id"], {"id": "SL-01", "type": "slice", "title": "实现 1",
+                                                 "parent": "US-01", "status": "review"})
+        moved = self.relay.move_item("SL-01", "ready", actor="human", approved=True)
+        self.assertEqual(moved["status"], "ready")
+        self.assertFalse(moved.get("task_id"))
+
+    def test_start_points_at_the_task_still_holding_the_workflow(self):
+        task = self.relay.control(self.plan_ready(), "pause")
+        self.relay.save_item(self.config["id"], {"id": "SL-09", "type": "slice",
+                                                 "title": "实现 9", "parent": "US-01",
+                                                 "status": "ready"})
+        with self.assertRaises(ValueError) as caught:
+            self.relay.start(self.config, "SL-09 实现 9", "planner", item_id="SL-09")
+        self.assertIn(task["id"][:8], str(caught.exception))
+        self.assertIn("停止", str(caught.exception))
+
+    def test_starting_a_blocked_card_clears_the_stale_block(self):
+        self.relay.save_item(self.config["id"], {"id": "SL-11", "type": "slice", "title": "崖壁",
+                                                 "parent": "US-01", "status": "ready"})
+        self.relay.block_item("SL-11", "上一轮执行报告说这一步要人定")
+        task = self.relay.start(self.config, "崖壁", "planner", item_id="SL-11")
+        self.assertEqual(task["item_id"], "SL-11")
+        self.assertFalse(self.relay.get_item("SL-11").get("blocked"))
+
+    def test_log_lines_only_returns_what_is_new(self):
+        task = self.relay.start(self.config, "日志测试")
+        first = self.relay.log_lines(0)
+        self.assertTrue(first["lines"])
+        self.assertEqual(first["lines"][-1]["seq"], first["cursor"])
+        self.assertEqual(first["lines"][0]["workflow_name"], "测试")
+        self.assertEqual(self.relay.log_lines(first["cursor"])["lines"], [])
+        self.relay.control(self.relay.get_task(task["id"]), "stopped")
+        more = self.relay.log_lines(first["cursor"])
+        self.assertEqual([line["kind"] for line in more["lines"]], ["stopped"])
+        self.assertEqual(more["cursor"], more["lines"][-1]["seq"])
+
+    def test_story_column_follows_slice_rollup(self):
+        self.relay.save_item(self.config["id"], {"id": "US-01", "type": "story",
+                                                 "title": "矿区改造", "status": "backlog"})
+        self.relay.save_item(self.config["id"], {"id": "SL-01", "type": "slice", "title": "实现 1",
+                                                 "parent": "US-01", "status": "design"})
+        self.relay.save_item(self.config["id"], {"id": "SL-02", "type": "slice", "title": "实现 2",
+                                                 "parent": "US-01", "status": "done"})
+
+        def column_of(story_id):
+            board = self.relay.board(self.config["id"])
+            for column in board["columns"]:
+                if any(card["id"] == story_id for card in column["cards"]):
+                    return column["key"]
+            return None
+
+        self.assertEqual(column_of("US-01"), "design")
+        with self.assertRaises(ValueError):
+            self.relay.move_item("US-01", "ready", actor="human", approved=True)
+        self.relay.move_item("SL-01", "ready", actor="human", approved=True)
+        self.assertEqual(column_of("US-01"), "ready")
+
+    def test_item_ids_do_not_cross_workflows(self):
+        # 卡号只在工作流内唯一：两个项目都有 US-01 时不许互相覆盖。
+        other = self.workflow("第二个", "guided")
+        item = {"id": "US-01", "type": "story", "title": "原来的故事", "status": "backlog"}
+        self.relay.save_item(self.config["id"], dict(item))
+        self.relay.save_item(other["id"], dict(item, title="第二个故事"))
+        self.assertEqual(self.relay.get_item("US-01")["title"], "原来的故事")
+        prefixed = [i for i in self.relay.items(other["id"]) if i["id"] == f"{other['id'][:8]}-US-01"]
+        self.assertEqual([i["title"] for i in prefixed], ["第二个故事"])
+
     def test_three_guided_rounds_and_acceptance(self):
         task = self.plan_ready()
         for number, action in ((1, "EXECUTE"), (2, "REWORK"), (3, "REWORK")):
@@ -75,12 +340,63 @@ class RelayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.relay.capture(task, raw, "executor")
         task = self.relay.capture(task, raw, "planner")
-        self.assertEqual((task["state"], task["resume"]), ("paused", "planning"))
+        # 轮次写错不是用户的活：自动让规划方按模板重发，同时把原文留档备查。
+        self.assertEqual(task["state"], "draft")
+        self.assertEqual(task["draft"]["kind"], "repair")
+        self.assertEqual(task["draft"]["stage"], "planning")
         self.assertEqual(self.relay.events(task["id"])[-1]["data"]["raw"], raw)
-        task = self.relay.control(task, "resume")
-        quoted = "普通回复中的引用\n" + self.plan(task, "EXECUTE", "正文")
-        task = self.relay.capture(task, quoted, "planner")
-        self.assertEqual(task["state"], "paused")
+        task = self.send(task)
+        self.assertEqual(task["state"], "planning")
+        # 回复前后带散文是常态（豆包尤其爱先讲结论），只要标签块本身合规就收；轮次/任务号仍严格校验。
+        wrapped = "普通回复中的引用\n" + self.plan(task, "EXECUTE", "正文") + "\n补充一句收尾。"
+        task = self.relay.capture(task, wrapped, "planner")
+        self.assertEqual(task["state"], "draft")
+        self.assertEqual(task["draft"]["target"], "executor")
+
+    def test_reply_with_a_slightly_misquoted_task_id_is_still_this_round(self):
+        """模型偶尔抄漏 id 末位，别把它判成“不是本轮结果”再无限重读。"""
+        task = self.plan_ready()
+        round5 = dict(task, round=5)
+        raw = self.plan(round5, "EXECUTE", "正文")
+        shorts = raw.replace(task["id"], task["id"][:-1])
+        parsed = protocol.parse(shorts, "planner", task["config"]["id"], task["id"], 5, "planning")
+        self.assertEqual(parsed[0], "EXECUTE")
+        wrong = raw.replace(task["id"], "ffffffff" + task["id"][8:])
+        with self.assertRaises(ValueError):
+            protocol.parse(wrong, "planner", task["config"]["id"], task["id"], 5, "planning")
+
+    def test_truncated_plan_asks_for_continuation_then_merges(self):
+        task = self.plan_ready()
+        full = self.plan(task, "EXECUTE", "第一段正文。" * 40)
+        cut = full[: full.index("[/RELAY_PROMPT]")]
+        task = self.relay.capture(task, cut, "planner")
+        self.assertEqual(task["state"], "draft")
+        self.assertEqual(task["draft"]["target"], "planner")
+        self.assertEqual(task["draft"]["kind"], "goal")
+        self.assertIn("被截断", task["draft"]["text"])
+        self.assertEqual(task["partial"], cut.strip())
+        task = self.send(task)
+        task = self.relay.capture(task, "第二段正文。\n[/RELAY_PROMPT]", "planner")
+        self.assertEqual(task["state"], "draft")
+        self.assertEqual(task["draft"]["target"], "executor")
+        self.assertIn("第一段正文", task["draft"]["text"])
+        self.assertIn("第二段正文", task["draft"]["text"])
+        self.assertEqual(task.get("partial"), "")
+
+    def test_executor_adapter_surface_is_declared(self):
+        import inspect
+
+        from adapters import ExecutorAdapter
+        from cli_dispatch import DoubaoDispatch
+
+        for name in ("dispatch", "poll", "cancel", "takeover", "supplement", "recover", "bootstrap"):
+            self.assertTrue(hasattr(ExecutorAdapter, name), f"基类没声明 {name}")
+            self.assertIsNot(getattr(DoubaoDispatch, name), getattr(ExecutorAdapter, name),
+                             f"豆包执行端没实现 {name}")
+        self.assertTrue(hasattr(DoubaoDispatch, "owns") and hasattr(DoubaoDispatch, "busy"))
+        self.assertEqual(list(inspect.signature(DoubaoDispatch.recover).parameters), ["self", "task"])
+        self.assertEqual(list(inspect.signature(DoubaoDispatch.supplement).parameters),
+                         ["self", "task", "text"])
 
     def test_restart_with_uncertain_delivery_and_stale_copy(self):
         original = self.relay.start(self.config, "检查")
@@ -93,10 +409,11 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(recovered, pending)
         with self.assertRaises(ValueError):
             restarted.copy_ready(recovered)
-        with self.assertRaises(ValueError):
-            restarted.control(recovered, "stopped")
-        retried = restarted.resolve(recovered, False)
+        alerted = restarted.attention(recovered, "需要人工核对")
+        retried = restarted.resolve(alerted, False)
         self.assertEqual(retried["draft"]["id"], pending["draft"]["id"])
+        self.assertFalse(retried["manual_attention"])
+        self.assertEqual(retried["reason"], "")
         confirmed = self.send(retried)
         self.assertEqual(confirmed["state"], "planning")
         with self.assertRaises(ValueError):
@@ -153,7 +470,11 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(snapshot["config"]["doubao"], "独立测试")
         other = self.workflow("其他工作流", "guided")
         outbound = self.plan(task, "EXECUTE", "独立任务").replace(self.config["id"], other["id"])
-        self.assertEqual(self.relay.capture(snapshot, outbound, "planner")["state"], "paused")
+        mismatched = self.relay.capture(snapshot, outbound, "planner")
+        # 别的会话发来的指令一律不收，改成要求重发，快照里的绑定保持原样。
+        self.assertEqual(mismatched["state"], "draft")
+        self.assertEqual(mismatched["draft"]["kind"], "repair")
+        self.assertEqual(mismatched["config"]["doubao"], "独立测试")
         self.assertFalse(valid_link("https://chatgpt.com.evil.local/c/9697c365-6f69-433d-ad20-2ba73cbfebf9"))
         self.assertFalse(valid_link(self.link + "?redirect=https://example.com"))
         self.assertTrue(valid_link(self.link.replace("/c/", "/g/g-p-abc/c/")))
@@ -166,6 +487,14 @@ class RelayTests(unittest.TestCase):
         records[-1]["response"] = {"unsupported": "content"}
         with self.assertRaisesRegex(ValueError, "未知的回复格式"):
             doubao_cli.latest_reply(output())
+
+    def test_cli_export_drops_work_log_and_keeps_final_answer(self):
+        response = ("继续处理任务\n\n已读取 C:\\work\\a.gd\n\nWrite file C:\\work\\b.gd\n\n"
+                    "12_施工报告.md\n\nPath: C:\\relay\\output\\12_施工报告.md\n\n"
+                    "## 结论\n\n五院已经落地。")
+        records = [{"query": "任务", "response": response}]
+        output = lambda: io.BytesIO(json.dumps(records, ensure_ascii=False).encode())
+        self.assertEqual(doubao_cli.latest_reply(output()), "## 结论\n\n五院已经落地。")
 
     def test_direct_history_import_prepares_draft_with_images_and_local_warnings(self):
         self.relay.save_workflow(self.config["id"], "测试", self.link, "独立测试", [], "guided", 3, 20, 40,
@@ -246,23 +575,40 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(len(task["draft"]["warnings"]), 1)
         self.assertIn("授权目录", task["draft"]["warnings"][0])
 
-    def test_repeat_timeout_and_human_required(self):
+    def test_blocked_report_goes_to_planner_and_repeat_instruction_is_held(self):
         task = self.plan_ready()
         task = self.send(self.relay.capture(task, self.plan(task, "EXECUTE", "先\r\n检查"), "planner"))
         blocked = self.relay.capture(task, self.result(task, "BLOCKED", "YES"), "executor")
-        self.assertEqual(blocked["state"], "paused")
-        task = self.relay.control(blocked, "resume")
-        task = self.send(self.relay.capture(task, self.result(task), "executor"))
-        task = self.relay.capture(task, self.plan(task, "REWORK", "先\n检查", 2), "planner")
-        self.assertEqual(task["state"], "paused")
-        self.assertIn("相同", task["reason"])
-        task = self.relay.control(task, "resume")
+        # 执行方说“受阻、要授权”先给规划方自己消化，不直接把人叫起来。
+        self.assertEqual(blocked["state"], "draft")
+        self.assertEqual(blocked["draft"]["target"], "planner")
+        self.assertIn("先自己消化", blocked["draft"]["text"])
+        reviewing = self.send(blocked)
+        self.assertEqual(reviewing["state"], "reviewing")
+        # 同一个要求换个换行再提一次：识别成重复指令，停下来而不是让豆包白跑一遍。
+        duplicate = self.relay.capture(reviewing, self.plan(reviewing, "REWORK", "先\n检查", 2), "planner")
+        self.assertEqual(duplicate["state"], "paused")
+        self.assertIn("相同", duplicate["reason"])
+        task = self.relay.control(duplicate, "resume")
         timeout = self.relay.expire(dict(task, round_at=0))
         self.assertEqual(timeout["state"], "paused")
-        with self.assertRaises(ValueError):
-            self.relay.control(timeout, "resume")
-        task = self.relay.control(self.relay.extend(timeout, 10), "resume")
+        # 超时后点“继续”不再把人挡在门外：流程自己续 30 分钟再跑。
+        task = self.relay.control(timeout, "resume")
         self.assertEqual(task["state"], "reviewing")
+
+    def test_malformed_reply_is_asked_again_before_bothering_the_human(self):
+        task = self.plan_ready()
+        broken = self.relay.capture(task, "我改好了，你看看吧。", "planner")
+        self.assertEqual(broken["state"], "draft")
+        self.assertEqual(broken["draft"]["kind"], "repair")
+        self.assertIn("没有通过协议校验", broken["draft"]["text"])
+        self.assertEqual(broken["auto_retry"], 1)
+        again = self.relay.capture(self.send(broken), "还是我改好了。", "planner")
+        self.assertEqual(again["auto_retry"], 2)
+        # 次数用完后不再自动回问，交给人看清楚到底发生了什么。
+        held = self.relay.capture(self.send(again), "我就是不改格式。", "planner")
+        self.assertEqual(held["state"], "paused")
+        self.assertIn("协议", held["reason"])
 
     def test_single_attachments_partial_export_and_authorization(self):
         task = self.relay.start(self.workflow("手动", "manual"), source="executor")
@@ -323,6 +669,29 @@ class RelayTests(unittest.TestCase):
                                            encoding="utf-8")
         (logs / "exit.json").write_text('{"exit_code":0}', encoding="utf-8")
 
+    def opencode_task(self, name, session="", model=""):
+        workflow = self.relay.save_workflow(
+            None, name, self.link, "OpenCode 测试", [], "manual", 3, 20, 40,
+            dict(project=str(self.authorized), session=session, model=model),
+            executor_type="opencode",
+        )
+        config = next(record for record in self.relay.workflows() if record["id"] == workflow)
+        return self.relay.capture(self.relay.start(config), "合成草稿", "planner")
+
+    def opencode_receipt(self, task, session, raw="任务已完成", extra=None):
+        logs = self.relay.cli_logs(task)
+        logs.mkdir(parents=True, exist_ok=True)
+        events = [
+            {"type": "step_start", "sessionID": session, "part": {"type": "step-start"}},
+            {"type": "text", "sessionID": session, "part": {"type": "text", "text": raw, "time": {}}},
+            {"type": "step_finish", "sessionID": session, "part": {"type": "step-finish", "reason": "stop"}},
+        ]
+        if extra:
+            events.insert(1, extra)
+        (logs / "stdout.jsonl").write_text(
+            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in events), encoding="utf-8")
+        (logs / "exit.json").write_text('{"exit_code":0}', encoding="utf-8")
+
     def test_cli_stage_scopes_inputs_and_recovers_completed_run(self):
         source = self.authorized / "trace.log"
         source.write_bytes(b"source")
@@ -331,15 +700,20 @@ class RelayTests(unittest.TestCase):
         task = self.relay.save_draft(task, task["draft"]["text"], [item])
         running = self.relay.copy_ready(task, cli=True)
         another = self.cli_task("第二个工作流")
-        with self.assertRaisesRegex(ValueError, "另一条"):
-            self.relay.copy_ready(another, cli=True)
+        another_running = self.relay.copy_ready(another, cli=True)
+        self.assertEqual(another_running["state"], "cli_running")
         project, output, prompt = doubao_cli.stage(running["config"]["cli"]["project"], running["draft"]["id"],
                                                    [item], self.relay.file_path, running["draft"]["text"])
         self.assertEqual(project, self.authorized.resolve())
         self.assertIn(b"trace.log", prompt)
+        self.assertIn("交付附件最多 4 个".encode("utf-8"), prompt)
+        self.assertIn("拼接成一张拼图".encode("utf-8"), prompt)
+        self.assertIn("不要上传视频".encode("utf-8"), prompt)
         self.assertNotIn(str(self.directory).encode("utf-8"), prompt)
         staged = output.parent / "input" / "1" / "trace.log"
         self.assertEqual(staged.read_bytes(), source.read_bytes())
+        self.assertIn(str(staged.resolve()).encode("utf-8"), prompt)
+        self.assertIn(str(output.resolve()).encode("utf-8"), prompt)
         (output / "result.json").write_text('{"ok":true}', encoding="utf-8")
         (output / "unknown.exe").write_bytes(b"test placeholder")
         self.cli_receipt(running, "session-123456")
@@ -358,6 +732,62 @@ class RelayTests(unittest.TestCase):
         with ZipFile(archive_path) as archive:
             entry = f"cli-runs/{running['draft']['id']}/stdout.jsonl"
             self.assertIn(b"session-123456", archive.read(entry))
+
+    def test_registry_defaults_and_reserves_future_adapter_slots(self):
+        planners = runtime.planner_registry(self.relay)
+        executor = runtime.executor_registry(self.relay).get({})
+        planner = planners.get({})
+        self.assertIsInstance(planner, PlannerAdapter)
+        self.assertEqual(planner.kind, "chatgpt")
+        self.assertIsInstance(executor, ExecutorAdapter)
+        self.assertEqual(executor.kind, "doubao")
+        with self.assertRaisesRegex(ValueError, "尚未接入"):
+            planners.get({"planner": {"type": "gemini"}})
+        self.assertIn("claude", {item["kind"] for item in runtime.available(runtime.PLANNERS)})
+        self.assertIn("codex", {item["kind"] for item in runtime.available(runtime.EXECUTORS)})
+
+    def test_workflow_records_provider_types_for_legacy_and_new(self):
+        workflow = self.relay.save_workflow(
+            None, "架构类型", self.link, "独立测试", [str(self.authorized)], "manual", 3, 20, 40,
+            planner_type="chatgpt", executor_type="doubao")
+        config = next(item for item in self.relay.workflows() if item["id"] == workflow)
+        self.assertEqual(config["planner_type"], "chatgpt")
+        self.assertEqual(config["executor_type"], "doubao")
+        self.assertEqual(config["planner"]["type"], "chatgpt")
+        self.assertEqual(config["executor"]["type"], "doubao")
+
+    def test_cleanup_prunes_old_runs_and_unreferenced_cache_only(self):
+        project = self.authorized.resolve()
+        source = self.authorized / "keep.log"
+        source.write_bytes(b"keep")
+        item = self.relay.cache_file(source, [self.authorized])
+        base = project / ".ai-relay"
+        old_run = base / ("a" * 32)
+        new_run = base / ("b" * 32)
+        for run in (old_run, new_run):
+            (run / "input" / "1").mkdir(parents=True)
+            (run / "input" / "1" / "file.txt").write_text("x", encoding="utf-8")
+        stamp = time.time() - 30 * 86400
+        for path in [old_run, *old_run.rglob("*")]:
+            os.utime(path, (stamp, stamp))
+        self.cli_task("清理测试")
+        task = self.cli_task("引用附件")
+        self.relay.save_draft(task, "带附件", [item])
+        self.assertEqual(maintenance.cleanup_staging(self.relay, days=7)["removed"], 1)
+        self.assertFalse(old_run.exists())
+        self.assertTrue(new_run.exists())
+        old_cache = self.relay.directory / "files" / ("c" * 64)
+        old_cache.mkdir(parents=True)
+        (old_cache / "orphan.bin").write_bytes(b"orphan")
+        for path in [old_cache, *old_cache.rglob("*")]:
+            os.utime(path, (stamp, stamp))
+        cache_dir = self.relay.file_path(item).parent
+        for path in [cache_dir, *cache_dir.rglob("*")]:
+            os.utime(path, (stamp, stamp))
+        result = maintenance.cleanup_cache(self.relay, days=7)
+        self.assertEqual(result["removed"], 1)
+        self.assertFalse(old_cache.exists())
+        self.assertTrue(self.relay.file_path(item).is_file())
 
     def test_cli_wrong_session_and_unknown_delivery_cannot_retry(self):
         task = self.cli_task("已有 CLI 会话", "session-expected")
@@ -379,6 +809,64 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(manual["state"], "executing")
         self.assertTrue(manual["cli_disabled"])
 
+    def test_cli_run_without_receipt_is_recovered_from_log_result(self):
+        running = self.relay.copy_ready(self.cli_task("无回执", "session-noreceipt"), cli=True)
+        logs = self.relay.cli_logs(running)
+        logs.mkdir(parents=True, exist_ok=True)
+        finals = [
+            {"type": "system", "subtype": "init", "session_id": "session-noreceipt"},
+            {"type": "result", "session_id": "session-noreceipt", "subtype": "success", "is_error": False,
+             "result": {"type": "text", "content": "本轮完成，正文在这里。"}},
+        ]
+        (logs / "stdout.jsonl").write_text("".join(json.dumps(item) + "\n" for item in finals), encoding="utf-8")
+        stale = time.time() - 600
+        os.utime(logs / "stdout.jsonl", (stale, stale))
+        self.assertTrue(doubao_cli.has_result(logs / "stdout.jsonl"))
+        done = DoubaoDispatch(self.relay).poll(running)
+        self.assertEqual(done["state"], "draft")
+        self.assertIn("本轮完成", done["draft"]["text"])
+
+    def test_cli_run_without_receipt_or_result_becomes_recoverable(self):
+        running = self.relay.copy_ready(self.cli_task("无回执无结果", "session-dead"), cli=True)
+        logs = self.relay.cli_logs(running)
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "stdout.jsonl").write_text(
+            json.dumps({"type": "assistant", "session_id": "session-dead"}) + "\n", encoding="utf-8")
+        stale = time.time() - 600
+        os.utime(logs / "stdout.jsonl", (stale, stale))
+        with patch.object(doubao_cli, "read_latest", side_effect=ValueError("豆包 CLI 未能导出绑定会话")):
+            lost = DoubaoDispatch(self.relay).poll(running)
+        self.assertEqual(lost["state"], "cli_unknown")
+        self.assertIn("补收", lost["reason"])
+        self.assertEqual(lost["auto_retry"], 1)
+
+    def test_stalled_cli_is_closed_as_delivery_instead_of_waiting_forever(self):
+        """进程还活着但十几分钟零输出：判卡死，按本轮产物结账，别一直显示“等待本地 CLI”。"""
+        running = self.relay.copy_ready(self.cli_task("卡死", "session-hung"), cli=True)
+        logs = self.relay.cli_logs(running)
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "stdout.jsonl").write_text(
+            json.dumps({"type": "assistant", "session_id": "session-hung"}) + "\n", encoding="utf-8")
+        stale = time.time() - 3600
+        os.utime(logs / "stdout.jsonl", (stale, stale))
+        output = Path(running["config"]["cli"]["project"]) / ".ai-relay" / running["draft"]["id"] / "output"
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "SL02-报告.md").write_text("# 报告\n草浪已改", encoding="utf-8")
+        os.utime(output / "SL02-报告.md", (stale, stale))
+        os.utime(output, (stale, stale))
+
+        dispatch = DoubaoDispatch(self.relay)
+        hung = Mock(pid=4321)
+        hung.poll.return_value = None
+        dispatch.processes[running["id"]] = hung
+        with patch.object(doubao_cli, "stop") as stopped:
+            done = dispatch.poll(self.relay.get_task(running["id"]))
+        stopped.assert_called_once()
+        self.assertEqual(done["state"], "draft")
+        self.assertEqual(done["draft"]["target"], "planner")
+        self.assertIn("草浪已改", done["draft"]["text"])
+        self.assertEqual([f["name"] for f in done["draft"]["files"]], ["SL02-报告.md"])
+
     def test_cli_refused_tool_approval_is_not_success(self):
         running = self.relay.copy_ready(self.cli_task("CLI 审批", "session-approved"), cli=True)
         event = {"type": "user", "session_id": "session-approved", "message": {"content": [
@@ -388,6 +876,377 @@ class RelayTests(unittest.TestCase):
         paused = DoubaoDispatch(self.relay).poll(running)
         self.assertEqual(paused["state"], "cli_unknown")
         self.assertIn("需要人工确认", paused["reason"])
+
+    def test_opencode_is_registered_as_a_real_executor(self):
+        executor = runtime.executor_registry(self.relay).get({"executor_type": "opencode"})
+        self.assertIsInstance(executor, OpencodeDispatch)
+        self.assertIsInstance(executor, ExecutorAdapter)
+        self.assertEqual(executor.kind, "opencode")
+        enabled = {item["kind"]: item["enabled"] for item in runtime.available(runtime.EXECUTORS)}
+        self.assertTrue(enabled["opencode"])
+        self.assertFalse(enabled["codex"])
+
+    def test_opencode_receipt_binds_session_and_lands_in_review(self):
+        task = self.opencode_task("OpenCode 新会话")
+        running = self.relay.copy_ready(task, cli=True)
+        self.assertEqual(running["state"], "cli_running")
+        self.assertEqual(running["config"]["cli"]["type"], "opencode")
+        self.opencode_receipt(running, "ses_0123456789abcdef", "本轮做完了")
+        done = OpencodeDispatch(self.relay).poll(running)
+        self.assertEqual(done["state"], "draft")
+        self.assertEqual(done["draft"]["target"], "planner")
+        self.assertIn("本轮做完了", done["draft"]["text"])
+        config = next(record for record in self.relay.workflows() if record["id"] == done["config"]["id"])
+        self.assertEqual(config["executor_type"], "opencode")
+        self.assertEqual(config["cli"]["session"], "ses_0123456789abcdef")
+
+    def test_opencode_error_event_is_not_a_success(self):
+        running = self.relay.copy_ready(self.opencode_task("OpenCode 报错", "ses_error00001"), cli=True)
+        error = {"type": "error", "sessionID": "ses_error00001",
+                 "error": {"name": "UnknownError", "data": {"message": "Model not found: opencode/nope"}}}
+        self.opencode_receipt(running, "ses_error00001", extra=error)
+        paused = OpencodeDispatch(self.relay).poll(running)
+        self.assertEqual(paused["state"], "cli_unknown")
+        self.assertIn("Model not found", paused["reason"])
+
+    def test_bind_executor_switches_workflow_to_opencode(self):
+        workflow_id = self.relay.save_workflow(None, "网页端换执行端", self.link, "独立测试", [],
+                                               "manual", 3, 20, 40,
+                                               {"project": self.authorized, "session": "session_bind"})
+        bound = self.relay.bind_executor(workflow_id, "opencode", self.authorized,
+                                         session="ses_switch000001",
+                                         model="opencode/gemini-3-flash")
+        self.assertEqual(bound["executor_type"], "opencode")
+        self.assertEqual(bound["executor"]["type"], "opencode")
+        self.assertEqual(bound["cli"]["session"], "ses_switch000001")
+        self.assertEqual(bound["cli"]["model"], "opencode/gemini-3-flash")
+        self.assertEqual(bound["mode"], "manual")
+        self.assertEqual(bound["rounds"], 3)
+        reopened = next(item for item in self.relay.workflows() if item["id"] == workflow_id)
+        self.assertEqual(runtime.executor_kind(reopened), "opencode")
+        with self.assertRaises(ValueError):
+            self.relay.bind_executor(workflow_id, "opencode", self.authorized, model="gemini-3-flash")
+        with self.assertRaises(ValueError):
+            self.relay.bind_executor(workflow_id, "opencode", "F:\\")
+
+    def test_opencode_wrong_session_is_rejected(self):
+        running = self.relay.copy_ready(self.opencode_task("OpenCode 会话校验", "ses_expected0001"), cli=True)
+        self.opencode_receipt(running, "ses_other000001")
+        paused = OpencodeDispatch(self.relay).poll(running)
+        self.assertEqual(paused["state"], "cli_unknown")
+        self.assertIn("绑定不一致", paused["reason"])
+
+    def test_opencode_denied_tool_is_attention_not_delivery(self):
+        running = self.relay.copy_ready(self.opencode_task("OpenCode 授权", "ses_denied00001"), cli=True)
+        denied = {"type": "tool_use", "sessionID": "ses_denied00001",
+                  "part": {"type": "tool", "tool": "bash", "callID": "call_1",
+                           "state": {"status": "error", "output": "permission denied by user"}}}
+        self.opencode_receipt(running, "ses_denied00001", extra=denied)
+        paused = OpencodeDispatch(self.relay).poll(running)
+        self.assertEqual(paused["state"], "cli_unknown")
+        self.assertIn("授权", paused["reason"])
+
+    def test_opencode_stage_scopes_output_and_caps_prompt(self):
+        (self.authorized / "trace.log").write_bytes(b"source")
+        item = self.relay.cache_file(self.authorized / "trace.log", [self.authorized])
+        project, output, payload = opencode_cli.stage(
+            str(self.authorized.resolve()), "run-opencode", [item], self.relay.file_path, "做点活")
+        self.assertEqual(project, self.authorized.resolve())
+        self.assertEqual(output.name, "output")
+        self.assertIn(str(output.resolve()).encode("utf-8"), payload)
+        self.assertIn("交付附件最多 4 个".encode("utf-8"), payload)
+        with self.assertRaises(ValueError):
+            opencode_cli.stage(str(self.authorized.resolve()), "run-opencode-2", [], self.relay.file_path,
+                               "字" * (opencode_cli.MAX_INPUT_CHARS + 1))
+
+    def test_opencode_arguments_keep_model_and_auto_switch(self):
+        args = opencode_cli.arguments({"session": "ses_abc12345", "model": "opencode/gemini-3-flash"}, "干活")
+        self.assertEqual(args[0], "run")
+        self.assertIn("--format", args)
+        self.assertIn("json", args)
+        self.assertIn("--session", args)
+        self.assertIn("--model", args)
+        self.assertIn("--auto", args)
+        self.assertEqual(args[-1], "干活")
+        quiet = opencode_cli.arguments({"session": "", "auto": False}, "干活")
+        self.assertNotIn("--auto", quiet)
+        with self.assertRaises(ValueError):
+            opencode_cli.arguments({"model": "gemini-3-flash"}, "干活")
+        with self.assertRaises(ValueError):
+            opencode_cli.arguments({"session": "坏 会话"}, "干活")
+
+    def test_opencode_dispatch_polls_a_real_process_to_review(self):
+        task = self.opencode_task("OpenCode 实进程")
+        script = Path(self.workspace.name) / "fake_opencode.py"
+        script.write_text(
+            "import json, sys\n"
+            "sid = sys.argv[1]\n"
+            "for event in (\n"
+            "    {'type': 'step_start', 'sessionID': sid, 'part': {'type': 'step-start'}},\n"
+            "    {'type': 'text', 'sessionID': sid, 'part': {'type': 'text', 'text': '真实进程交付'}},\n"
+            "    {'type': 'step_finish', 'sessionID': sid, 'part': {'type': 'step-finish', 'reason': 'stop'}},\n"
+            "):\n"
+            "    print(json.dumps(event, ensure_ascii=False), flush=True)\n",
+            encoding="utf-8")
+
+        def fake_start(argv, project, binding, payload, logs):
+            stdout = (logs / "stdout.jsonl").open("wb")
+            stderr = (logs / "stderr.log").open("wb")
+            self.addCleanup(stdout.close)
+            self.addCleanup(stderr.close)
+            return subprocess.Popen([sys.executable, str(script), "ses_real000001"], cwd=str(project),
+                                    stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+
+        with patch.object(opencode_cli, "command", return_value=["opencode"]), \
+                patch.object(opencode_cli, "start", side_effect=fake_start):
+            dispatch = OpencodeDispatch(self.relay)
+            started = dispatch.dispatch(task)
+            self.assertEqual(started["state"], "cli_running")
+            for _ in range(100):
+                done = dispatch.poll(started)
+                if done["state"] != "cli_running":
+                    break
+                time.sleep(0.05)
+        self.assertEqual(done["state"], "draft")
+        self.assertIn("真实进程交付", done["draft"]["text"])
+        config = next(record for record in self.relay.workflows() if record["id"] == done["config"]["id"])
+        self.assertEqual(config["cli"]["session"], "ses_real000001")
+
+    def test_opencode_read_latest_takes_last_assistant_text(self):
+        exported = {
+            "info": {"id": "ses_0123456789abcdef", "title": "测试"},
+            "messages": [
+                {"type": "user", "text": "第一问"},
+                {"type": "assistant", "content": [
+                    {"type": "reasoning", "text": "想一想"},
+                    {"type": "text", "text": "旧答复"}]},
+                {"type": "user", "text": "第二问"},
+                {"type": "assistant", "content": [
+                    {"type": "tool", "name": "bash"},
+                    {"type": "text", "text": "新答复"},
+                    {"type": "text", "text": "第二段"}]},
+            ],
+        }
+
+        def fake_run(argv, **kwargs):
+            kwargs["stdout"].write(json.dumps(exported, ensure_ascii=False).encode("utf-8"))
+            return Mock(returncode=0)
+
+        with patch.object(opencode_cli, "command", return_value=["opencode"]), \
+                patch.object(opencode_cli.subprocess, "run", side_effect=fake_run):
+            raw = opencode_cli.read_latest(str(self.authorized), "ses_0123456789abcdef")
+        self.assertEqual(raw, "新答复\n\n第二段")
+
+    def antigravity_task(self, name, session="", model=""):
+        workflow = self.relay.save_workflow(
+            None, name, self.link, "Antigravity 测试", [], "manual", 3, 20, 40,
+            dict(project=str(self.authorized), session=session, model=model),
+            executor_type="antigravity",
+        )
+        config = next(record for record in self.relay.workflows() if record["id"] == workflow)
+        return self.relay.capture(self.relay.start(config), "合成草稿", "planner")
+
+    def antigravity_receipt(self, task, session, raw="任务已完成", status="SUCCESS"):
+        logs = self.relay.cli_logs(task)
+        logs.mkdir(parents=True, exist_ok=True)
+        envelope = {"conversation_id": session, "status": status, "response": raw,
+                    "duration_seconds": 3.9, "num_turns": 1}
+        (logs / "stdout.jsonl").write_text(json.dumps(envelope, ensure_ascii=False) + "\n",
+                                           encoding="utf-8")
+        (logs / "exit.json").write_text('{"exit_code":0}', encoding="utf-8")
+
+    def test_antigravity_is_registered_as_a_real_executor(self):
+        executor = runtime.executor_registry(self.relay).get({"executor_type": "antigravity"})
+        self.assertIsInstance(executor, AntigravityDispatch)
+        self.assertIsInstance(executor, ExecutorAdapter)
+        self.assertEqual(executor.kind, "antigravity")
+        self.assertEqual(executor.label, "Antigravity")
+        enabled = {item["kind"]: item["enabled"] for item in runtime.available(runtime.EXECUTORS)}
+        self.assertTrue(enabled["antigravity"])
+
+    def test_antigravity_receipt_binds_conversation_and_lands_in_review(self):
+        task = self.antigravity_task("Antigravity 新会话")
+        running = self.relay.copy_ready(task, cli=True)
+        self.assertEqual(running["config"]["cli"]["type"], "antigravity")
+        self.antigravity_receipt(running, "b72fa75e-0665-4310-afcd-dd5d7b363d48", "本轮做完了")
+        done = AntigravityDispatch(self.relay).poll(running)
+        self.assertEqual(done["state"], "draft")
+        self.assertEqual(done["draft"]["target"], "planner")
+        self.assertIn("本轮做完了", done["draft"]["text"])
+        config = next(record for record in self.relay.workflows() if record["id"] == done["config"]["id"])
+        self.assertEqual(config["cli"]["session"], "b72fa75e-0665-4310-afcd-dd5d7b363d48")
+
+    def test_antigravity_non_success_status_is_not_a_delivery(self):
+        running = self.relay.copy_ready(self.antigravity_task("Antigravity 报错", "11111111-2222-3333-4444-555555555555"),
+                                        cli=True)
+        self.antigravity_receipt(running, "11111111-2222-3333-4444-555555555555",
+                                 "quota exhausted", status="ERROR")
+        paused = AntigravityDispatch(self.relay).poll(running)
+        self.assertEqual(paused["state"], "cli_unknown")
+        self.assertIn("ERROR", paused["reason"])
+
+    def test_antigravity_wrong_conversation_is_rejected(self):
+        # 会话 ID 写错时 agy 只警告然后另开新会话，绝不能被当成原会话的结果。
+        running = self.relay.copy_ready(
+            self.antigravity_task("Antigravity 会话校验", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"), cli=True)
+        self.antigravity_receipt(running, "99999999-8888-7777-6666-555555555555")
+        paused = AntigravityDispatch(self.relay).poll(running)
+        self.assertEqual(paused["state"], "cli_unknown")
+        self.assertIn("会话与绑定不一致", paused["reason"])
+
+    def test_antigravity_arguments_keep_conversation_model_and_auto_switch(self):
+        args = antigravity_cli.arguments({"session": "b72fa75e-0665-4310-afcd-dd5d7b363d48",
+                                          "model": "gemini-4-hydrogen-high"}, "干活")
+        self.assertEqual(args[0], "-p")
+        self.assertIn("--output-format", args)
+        self.assertIn("json", args)
+        self.assertIn("--conversation", args)
+        self.assertIn("--model", args)
+        self.assertIn("--dangerously-skip-permissions", args)
+        quiet = antigravity_cli.arguments({"session": "", "auto": False}, "干活")
+        self.assertNotIn("--dangerously-skip-permissions", quiet)
+        with self.assertRaises(ValueError):
+            antigravity_cli.arguments({"model": "opencode/gemini-3-flash"}, "干活")
+        with self.assertRaises(ValueError):
+            antigravity_cli.arguments({"session": "坏 会话"}, "干活")
+
+    def test_antigravity_stage_scopes_output_and_caps_prompt(self):
+        project, output, payload = antigravity_cli.stage(
+            str(self.authorized.resolve()), "a" * 32, [], self.relay.file_path, "做点事")
+        self.assertEqual(project, self.authorized.resolve())
+        self.assertEqual(output, project / ".ai-relay" / ("a" * 32) / "output")
+        self.assertIn("交付附件最多 4 个".encode("utf-8"), payload)
+        with self.assertRaises(ValueError):
+            antigravity_cli.stage(str(self.authorized.resolve()), "b" * 32, [], self.relay.file_path,
+                                  "长" * (antigravity_cli.MAX_INPUT_CHARS + 1))
+
+    def test_antigravity_stage_can_reuse_the_same_draft(self):
+        """重试复用同一草稿号：上一轮暂存目录还在，也得能再起一次（WinError 183 回归）。"""
+        first, output, _ = antigravity_cli.stage(
+            str(self.authorized.resolve()), "c" * 32, [], self.relay.file_path, "第一次")
+        (output / "旧产物.md").write_text("上一轮", encoding="utf-8")
+        again, output2, payload = antigravity_cli.stage(
+            str(self.authorized.resolve()), "c" * 32, [], self.relay.file_path, "第二次")
+        self.assertEqual(again, first)
+        self.assertEqual(output2, output)
+        self.assertEqual(list(output.iterdir()), [])
+        self.assertIn("第二次".encode("utf-8"), payload)
+
+    def test_quiet_cli_that_keeps_writing_delivery_is_not_called_hung(self) -> None:
+        """agy 整轮不写 stdout：交付目录还在长，就不能判卡死。"""
+        running = self.relay.copy_ready(self.cli_task("静默干活", "session-quiet"), cli=True)
+        logs = self.relay.cli_logs(running)
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "stdout.jsonl").write_text("", encoding="utf-8")
+        stale = time.time() - 3600
+        os.utime(logs / "stdout.jsonl", (stale, stale))
+        output = Path(running["config"]["cli"]["project"]) / ".ai-relay" / running["draft"]["id"] / "output"
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "正在写.md").write_text("# 进度", encoding="utf-8")
+
+        dispatch = DoubaoDispatch(self.relay)
+        alive = Mock(pid=4322)
+        alive.poll.return_value = None
+        dispatch.processes[running["id"]] = alive
+        with patch.object(doubao_cli, "stop") as stopped:
+            still = dispatch.poll(self.relay.get_task(running["id"]))
+        stopped.assert_not_called()
+        self.assertEqual(still["state"], "cli_running")
+
+    def test_antigravity_read_latest_takes_last_model_step(self):
+        home = self.directory / "agy-home"
+        folder = home / "conversations"
+        folder.mkdir(parents=True)
+        session = "b72fa75e-0665-4310-afcd-dd5d7b363d48"
+
+        def model_step(text):
+            body = text.encode("utf-8")
+            inner = b"\x0a" + bytes([len(body)]) + body
+            return b"\xa2\x01" + bytes([len(inner)]) + inner
+
+        connection = sqlite3.connect(folder / f"{session}.db")
+        connection.execute("CREATE TABLE steps (idx integer primary key, step_type integer, step_payload blob)")
+        connection.execute("INSERT INTO steps VALUES (1, 14, ?)", (b"user step",))
+        connection.execute("INSERT INTO steps VALUES (2, 15, ?)", (model_step("旧答复"),))
+        connection.execute("INSERT INTO steps VALUES (3, 15, ?)", (model_step("新答复"),))
+        connection.commit()
+        connection.close()
+        with patch.dict(os.environ, {"ANTIGRAVITY_CLI_HOME": str(home)}):
+            self.assertEqual(antigravity_cli.read_latest(str(self.authorized), session), "新答复")
+            with self.assertRaisesRegex(ValueError, "找不到"):
+                antigravity_cli.read_latest(str(self.authorized), "00000000-0000-0000-0000-000000000000")
+
+    def test_antigravity_sessions_filter_by_workspace(self):
+        home = self.directory / "agy-index"
+        home.mkdir()
+        connection = sqlite3.connect(home / "conversation_summaries.db")
+        connection.execute(
+            "CREATE TABLE conversation_summaries (conversation_id text, title text, preview text, "
+            "workspace_uris text, last_modified_time text)")
+        connection.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)",
+                           ("b72fa75e-0665-4310-afcd-dd5d7b363d48", "", "本项目会话",
+                            json.dumps([self.authorized.resolve().as_uri()]), "2026-12-02 14:40:23"))
+        connection.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)",
+                           ("99999999-8888-7777-6666-555555555555", "别的项目", "",
+                            json.dumps([(self.directory / "other").as_uri()]), "2026-12-01 10:00:00"))
+        connection.commit()
+        connection.close()
+        with patch.dict(os.environ, {"ANTIGRAVITY_CLI_HOME": str(home)}):
+            records = antigravity_cli.sessions(str(self.authorized))
+        self.assertEqual(records, [("b72fa75e-0665-4310-afcd-dd5d7b363d48", "本项目会话")])
+
+    def test_antigravity_model_uses_bare_id_not_provider_slash_model(self):
+        workflow = self.relay.save_workflow(
+            None, "Antigravity 模型", self.link, "Antigravity 测试", [str(self.authorized)], "manual", 3, 20, 40,
+            dict(project=str(self.authorized), session="", model="gemini-4-hydrogen-high"),
+            executor_type="antigravity")
+        config = next(item for item in self.relay.workflows() if item["id"] == workflow)
+        self.assertEqual(config["cli"]["model"], "gemini-4-hydrogen-high")
+        with self.assertRaises(ValueError):
+            self.relay.save_workflow(
+                None, "Antigravity 模型错", self.link, "Antigravity 测试", [str(self.authorized)], "manual",
+                3, 20, 40, dict(project=str(self.authorized), session="", model="opencode/gemini-3-flash"),
+                executor_type="antigravity")
+
+    def test_antigravity_dispatch_polls_a_real_process_to_review(self):
+        task = self.antigravity_task("Antigravity 实进程")
+        script = Path(self.workspace.name) / "fake_agy.py"
+        script.write_text(
+            "import json\n"
+            "print(json.dumps({'conversation_id': '11111111-2222-3333-4444-555555555555',\n"
+            "                  'status': 'SUCCESS', 'response': '真实进程交付', 'num_turns': 1},\n"
+            "                 ensure_ascii=False), flush=True)\n",
+            encoding="utf-8")
+
+        def fake_start(argv, project, binding, payload, logs):
+            stdout = (logs / "stdout.jsonl").open("wb")
+            stderr = (logs / "stderr.log").open("wb")
+            self.addCleanup(stdout.close)
+            self.addCleanup(stderr.close)
+            return subprocess.Popen([sys.executable, str(script)], cwd=str(project),
+                                    stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+
+        with patch.object(antigravity_cli, "command", return_value=["agy"]), \
+                patch.object(antigravity_cli, "start", side_effect=fake_start):
+            dispatch = AntigravityDispatch(self.relay)
+            started = dispatch.dispatch(task)
+            self.assertEqual(started["state"], "cli_running")
+            for _ in range(100):
+                done = dispatch.poll(started)
+                if done["state"] != "cli_running":
+                    break
+                time.sleep(0.05)
+        self.assertEqual(done["state"], "draft")
+        self.assertIn("真实进程交付", done["draft"]["text"])
+        config = next(record for record in self.relay.workflows() if record["id"] == done["config"]["id"])
+        self.assertEqual(config["cli"]["session"], "11111111-2222-3333-4444-555555555555")
+
+    def test_workflow_rejects_a_model_that_is_not_provider_slash_model(self):
+        with self.assertRaises(ValueError):
+            self.relay.save_workflow(
+                None, "模型校验", self.link, "OpenCode 测试", [str(self.authorized)], "manual", 3, 20, 40,
+                dict(project=str(self.authorized), session="", model="gemini-3-flash"),
+                executor_type="opencode")
 
     def test_one_file_outside_roots_can_be_added_to_the_current_draft(self):
         config = self.workflow("单个文件授权", "manual")
@@ -458,6 +1317,20 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(failed["state"], "pending")
         self.assertEqual(failed["reason"], "输入框里已有未发送内容")
 
+    def test_uncertain_send_that_failed_before_the_button_can_be_resent(self):
+        task = self.relay.start(self.config, "第 5 轮审阅")
+        queued = self.relay.copy_ready(task, web=True)
+        self.assertEqual(queued["state"], "web_running")
+        failed = self.relay.web_result(
+            queued, "uncertain", "未识别到 ChatGPT 的本地文件选择器。请在保留的网页中查看附件状态。")
+        self.assertEqual(failed["state"], "draft")
+
+    def test_uncertain_send_after_the_button_waits_for_a_human(self):
+        task = self.relay.start(self.config, "第 5 轮审阅")
+        queued = self.relay.copy_ready(task, web=True)
+        failed = self.relay.web_result(queued, "uncertain", "按下发送后没有拿到回执")
+        self.assertEqual(failed["state"], "pending")
+
     def test_fill_ready_rejects_non_planner_or_busy_drafts(self):
         task = self.relay.start(self.config, "填入网页草稿")
         queued = self.relay.fill_ready(task)
@@ -479,6 +1352,18 @@ class RelayTests(unittest.TestCase):
             self.relay.copy_ready(task, web=True)
         forced = self.relay.copy_ready(task, web=True, force=True)
         self.assertEqual(forced["state"], "web_running")
+
+    def test_two_workflows_run_cli_tasks_in_parallel(self):
+        def cli_workflow(name):
+            self.relay.save_workflow(None, name, self.link, "独立测试", [str(self.authorized)],
+                                     "manual", 3, 20, 40,
+                                     cli={"project": str(self.authorized), "session": ""})
+            config = next(item for item in self.relay.workflows() if item["name"] == name)
+            return self.relay.capture(self.relay.start(config, ""), "合成草稿", "planner")
+
+        first = self.relay.copy_ready(cli_workflow("并行甲"), cli=True)
+        second = self.relay.copy_ready(cli_workflow("并行乙"), cli=True)
+        self.assertEqual((first["state"], second["state"]), ("cli_running", "cli_running"))
 
     def test_web_receipt_resolves_after_reopen_and_retry_has_new_id(self):
         task = self.relay.start(self.config, "网页自动发送")
@@ -532,6 +1417,153 @@ class RelayTests(unittest.TestCase):
         original_process.terminate.assert_not_called()
         with self.assertRaisesRegex(ValueError, "正在使用"):
             browser.acquire()
+
+
+    def test_capture_keeps_chatgpt_message_id(self):
+        workflow = self.workflow("消息编号", "manual")
+        task = self.relay.start(workflow, "", "planner")
+        captured = self.relay.capture(task, "原始回复", "planner",
+                                     history={"files": [], "warnings": [], "message_id": "msg_test_01"})
+        event = next(item for item in self.relay.events(task["id"]) if item["kind"] == "captured")
+        self.assertEqual(event["data"].get("message_id"), "msg_test_01")
+        self.assertEqual(captured["state"], "draft")
+
+    def test_prompts_enforce_convergence_and_invest(self):
+        planner = protocol.planner_prompt("wf", "task", "做一个最小闭环")
+        self.assertIn("INVEST", planner)
+        self.assertIn("每次只下发一个任务", planner)
+        self.assertIn("方案讨论最多 1 轮", planner)
+        review = protocol.review_prompt("wf", "task", 3, "执行报告", 3)
+        self.assertIn("禁止 REWORK", review)
+        self.assertIn("验收标准", review)
+        executor = protocol.executor_prompt("wf", "task", 3, "只做一个任务")
+        self.assertIn("只执行这一个任务", executor)
+        self.assertIn("交付物写入", executor)
+
+    def test_run_mode_switch_keeps_protocol_mode(self):
+        task = self.relay.start(self.config, "目标", "planner")
+        before = task["mode"]
+        switched = self.relay.set_run_mode(task, self.config, "manual")
+        self.assertEqual(switched["mode"], before)
+        self.assertEqual(switched["config"]["run_mode"], "manual")
+        self.assertFalse(switched["config"]["chatgpt_auto"])
+        workflow = next(item for item in self.relay.workflows() if item["id"] == self.config["id"])
+        self.assertEqual(workflow["run_mode"], "manual")
+
+    def test_attention_does_not_change_protocol_mode(self):
+        task = self.relay.start(self.config, "目标", "planner")
+        held = self.relay.attention(task, "读取不到新回复")
+        self.assertTrue(held["manual_attention"])
+        self.assertEqual(held["mode"], task["mode"])
+        cleared = self.relay.clear_attention(held, mode="auto", step_manual=False)
+        self.assertFalse(cleared["manual_attention"])
+        self.assertEqual(cleared["mode"], task["mode"])
+
+    def test_board_creates_six_columns_and_keeps_workflow_out_of_columns(self):
+        board = self.relay.board(None)
+        self.assertEqual([column["key"] for column in board["columns"]],
+                         ["backlog", "design", "ready", "running", "review", "done"])
+        # 工作流是自动流程，只进顶部流程条，不占看板工作项列。
+        self.assertEqual(board["count"], 0)
+        self.assertEqual([flow["type"] for flow in board["flows"]], ["workflow"])
+
+    def test_story_move_needs_evidence_for_model_and_approval_for_design(self):
+        story = self.relay.save_item(self.config, {"title": "村庄入口可交互", "type": "story"})
+        with self.assertRaises(ValueError):
+            self.relay.move_item(story["id"], "design", actor="chatgpt")
+        moved = self.relay.move_item(
+            story["id"], "design", actor="chatgpt",
+            evidence={"files": ["village.tscn"], "checks": "场景可加载"})
+        self.assertEqual(moved["status"], "design")
+        with self.assertRaises(ValueError):
+            self.relay.move_item(story["id"], "ready", actor="chatgpt",
+                                 evidence={"files": ["story.md"]})
+        approved = self.relay.move_item(story["id"], "ready", actor="chatgpt", approved=True,
+                                        evidence={"files": ["design.md"], "note": "人工已看方案"})
+        self.assertEqual(approved["status"], "ready")
+        with self.assertRaises(ValueError):
+            self.relay.move_item(story["id"], "running", actor="chatgpt")
+        running = self.relay.move_item(story["id"], "running", actor="chatgpt",
+                                       evidence={"task": "执行切片已指派", "checks": "准备就绪"})
+        self.assertEqual(running["status"], "running")
+
+    def test_running_column_is_wip_limited_and_done_needs_human(self):
+        first = self.relay.save_item(self.config, {"title": "第一张", "status": "ready"})
+        second = self.relay.save_item(self.config, {"title": "第二张", "status": "ready"})
+        self.relay.move_item(first["id"], "running", actor="system")
+        with self.assertRaises(ValueError):
+            self.relay.move_item(second["id"], "running", actor="system")
+        self.relay.move_item(first["id"], "review", actor="system", evidence={"logs": "测试通过"})
+        with self.assertRaises(ValueError):
+            self.relay.move_item(first["id"], "done", actor="chatgpt", approved=True,
+                                 evidence={"logs": "自证通过"})
+        done = self.relay.move_item(first["id"], "done", actor="human", approved=True,
+                                    note="人工签收")
+        self.assertEqual(done["status"], "done")
+
+    def test_blocked_item_must_be_unblocked_before_moving(self):
+        story = self.relay.save_item(self.config, {"title": "需要确认的故事"})
+        self.relay.block_item(story["id"], "缺少验收标准")
+        with self.assertRaises(ValueError):
+            self.relay.move_item(story["id"], "design", actor="human")
+        self.relay.unblock_item(story["id"])
+        moved = self.relay.move_item(story["id"], "design", actor="human")
+        self.assertEqual(moved["status"], "design")
+
+    def test_relay_result_moves_bound_card_to_review_and_rework(self):
+        task_id = "task-" + "a" * 20
+        card = self.relay.save_item(self.config, {
+            "id": "SL-77", "type": "slice", "title": "绑定卡片", "status": "running",
+            "task_id": task_id,
+        })
+        task = {"id": task_id, "round": 1}
+        self.relay._mirror_item_action(task, "DONE", "executor", "执行完成", {"sha256": "abc"})
+        self.assertEqual(self.relay.get_item(card["id"])["status"], "review")
+        self.relay._mirror_item_action(task, "REWORK", "planner", "返工说明", {"sha256": "def"})
+        self.assertEqual(self.relay.get_item(card["id"])["status"], "running")
+        self.relay._mirror_item_action(task, "BLOCKED", "executor", "权限不足", {"sha256": "ghi"})
+        blocked = self.relay.get_item(card["id"])
+        self.assertTrue(blocked["blocked"])
+        self.assertIn("权限不足", blocked["blocked_reason"])
+
+    def test_planner_accept_lands_the_card_in_done(self):
+        task_id = "task-" + "c" * 20
+        card = self.relay.save_item(self.config, {
+            "id": "SL-78", "type": "slice", "title": "自动验收卡", "status": "running",
+            "task_id": task_id,
+        })
+        task = {"id": task_id, "round": 4}
+        self.relay._mirror_item_action(task, "DONE", "executor", "执行完成", {"sha256": "abc"})
+        self.assertEqual(self.relay.get_item(card["id"])["status"], "review")
+        self.relay._mirror_item_action(task, "ACCEPT", "planner", "验收通过", {"sha256": "xyz"})
+        accepted = self.relay.get_item(card["id"])
+        self.assertEqual(accepted["status"], "done")
+        self.assertFalse(accepted["blocked"])
+        # 反悔要能回退：已完成可以人工退回待验收，并摘掉死任务。
+        reopened = self.relay.move_item("SL-78", "review", actor="human")
+        self.assertEqual(reopened["status"], "review")
+
+    def test_accepted_task_shows_its_card_as_done(self):
+        item = {"id": "SL-02", "type": "slice", "parent": "US-01",
+                "status": "running", "task_id": "t2"}
+        self.assertEqual(self.relay._item_status(item, {"id": "t2", "item_id": "SL-02",
+                                                        "state": "accepted"}), "done")
+
+
+    def test_log_lines_can_read_through_a_separate_connection(self):
+        """日志页走独立连接读：桌面命令队列再忙，日志也不该是空白。"""
+        import sqlite3
+        task = self.relay.start(self.config, "开工", source="planner")
+        self.assertIsNotNone(task)
+        other = sqlite3.connect(self.relay.directory / "relay.sqlite3")
+        other.row_factory = sqlite3.Row
+        try:
+            data = self.relay.log_lines(0, 50, connection=other)
+        finally:
+            other.close()
+        self.assertTrue(data["lines"])
+        self.assertEqual(data["lines"][-1]["workflow_name"], self.config["name"])
+        self.assertGreater(data["cursor"], 0)
 
 
 class HandoutTests(unittest.TestCase):
@@ -593,6 +1625,334 @@ class WebSceneTests(unittest.TestCase):
             self.assertTrue(answer["ok"])
             self.assertEqual(Stub.seen[-1], ("select", {"id": "abc"}))
 
+    def test_command_without_result_still_answers(self):
+        """命令本身没返回值时也要回一份 JSON；以前这里会掐断连接，前端只看到“卡住”。"""
+        import urllib.request
+        from webui import RelayServer
+
+        class Stub:
+            def command(self, cmd, payload):
+                return None
+
+            def web_file(self, sha, name):
+                return Path("/definitely/missing")
+
+        with tempfile.TemporaryDirectory() as folder:
+            server = RelayServer(Stub(), folder, "127.0.0.1", 0)
+            self.addCleanup(server.close)
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.port}/act?k={server.token}",
+                data=json.dumps({"cmd": "select", "payload": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertIn("ok", json.loads(urllib.request.urlopen(request).read()))
+
+
+class RoundFileTests(unittest.TestCase):
+    """审阅草稿必须带实物附件：文字里的本地路径 ChatGPT 读不到。"""
+
+    def setUp(self):
+        self.workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(self.workspace.cleanup)
+        root = Path(self.workspace.name)
+        self.authorized = root / "authorized"
+        self.authorized.mkdir()
+        self.project = root / "project"
+        self.relay = Relay(root / "store")
+        self.addCleanup(self.relay.db.close)
+        self.link = "https://chatgpt.com/c/9697c365-6f69-433d-ad20-2ba73cbfebf9"
+
+    def workflow(self, cli):
+        if cli:
+            self.relay.save_workflow(None, "带交付", self.link, "豆包会话", [str(self.authorized)],
+                                     "manual", 9, 20, 40,
+                                     cli=dict(type="doubao", project=str(self.project),
+                                              session="38457124768322306"))
+        return next(config for config in self.relay.workflows() if config["name"] == "带交付")
+
+    def deliver(self, folder, name, body=b"x"):
+        target = self.project / ".ai-relay" / folder / "output"
+        target.mkdir(parents=True, exist_ok=True)
+        path = target / name
+        path.write_bytes(body)
+        return path
+
+    def test_round_files_takes_newest_output_dir(self):
+        self.deliver("run-a", "old.md", b"old")
+        time.sleep(0.02)
+        self.deliver("run-b", "audit.md", "新报告".encode("utf-8"))
+        received = self.relay.round_files({"config": self.workflow(True), "draft": {"id": "gone"}}, None)
+        self.assertEqual({item["name"] for item in received["files"]}, {"audit.md"})
+
+    def test_gif_delivery_gets_a_six_panel_timeline_attached(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).with_name("_libs")))
+        from PIL import Image
+        target = self.project / ".ai-relay" / "run-gif" / "output"
+        target.mkdir(parents=True)
+        frames = [Image.new("RGB", (60, 40), (index * 20, 90, 120)) for index in range(10)]
+        path = target / "草浪.gif"
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=80, loop=0)
+        received = self.relay.round_files({"config": self.workflow(True), "draft": {"id": "run-gif"}}, None)
+        names = [item["name"] for item in received["files"]]
+        self.assertIn("草浪.gif", names)
+        timeline = [name for name in names if name.endswith("_时序.png")]
+        self.assertEqual(len(timeline), 1)
+        body = self.relay.file_path({"name": timeline[0],
+                                     "sha256": next(item["sha256"] for item in received["files"]
+                                                    if item["name"] == timeline[0])}).read_bytes()
+        self.assertTrue(body.startswith(b"\x89PNG"))
+        self.assertTrue(any("自动补一张 6 格时序图" in text for text in received["warnings"]))
+
+    def test_round_files_keeps_existing_and_dedupes(self):
+        path = self.deliver("run-c", "sheet.png")
+        item = self.relay.cache_file(path, [path.parent])
+        received = self.relay.round_files({"config": self.workflow(True), "draft": {"id": "run-c"}},
+                                          {"files": [item], "warnings": []})
+        self.assertEqual([entry["sha256"] for entry in received["files"]], [item["sha256"]])
+
+    def test_reopen_after_stop_builds_review_with_files(self):
+        self.deliver("run-d", "audit.md", "报告".encode("utf-8"))
+        config = self.workflow(True)
+        task = self.relay.start(config, "执行", source="executor")
+        task = self.relay.control(task, "stopped")
+        opened = self.relay.reopen(task, "豆包这一轮的完整报告，附件已写进 output。")
+        self.assertEqual(opened["state"], "draft")
+        self.assertEqual(opened["draft"]["target"], "planner")
+        self.assertEqual([item["name"] for item in opened["draft"]["files"]], ["audit.md"])
+
+
+class AbortTests(unittest.TestCase):
+    """执行端“停下来”不等于“做完了”：额度提示、看不懂的回复都不能送去验收。"""
+
+    def setUp(self):
+        self.workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(self.workspace.cleanup)
+        root = Path(self.workspace.name)
+        authorized = root / "authorized"
+        authorized.mkdir()
+        self.relay = Relay(root / "store")
+        self.addCleanup(self.relay.db.close)
+        self.link = "https://chatgpt.com/c/9697c365-6f69-433d-ad20-2ba73cbfebf9"
+        self.authorized = str(authorized)
+
+    def workflow(self, mode):
+        self.relay.save_workflow(None, f"测试-{mode}", self.link, "独立测试", [self.authorized], mode, 3, 20, 40)
+        return next(c for c in self.relay.workflows() if c["name"] == f"测试-{mode}")
+
+    def ids(self, task):
+        return protocol.identifiers(task["config"]["id"], task["id"], task["round"])
+
+    def executing(self, mode="guided"):
+        """走到“工单已发给豆包、等它回话”的位置。"""
+        setup = self.workflow(mode)
+        task = self.relay.start(setup, "只处理测试文本")
+        if mode == "guided":
+            task = self.relay.resolve(self.relay.copy_ready(task), True)
+            plan = (protocol.block("RELAY_CONTROL", f"ACTION=EXECUTE\n{self.ids(task)}\nAPPROVAL=NONE")
+                    + "\n\n" + protocol.block("RELAY_PROMPT", "去改矿窑"))
+        else:
+            plan = "去改矿窑"
+        task = self.relay.capture(self.relay.get_task(task["id"]), plan, "planner")
+        return self.relay.resolve(self.relay.copy_ready(task), True)
+
+    def test_quota_message_is_not_a_delivery(self):
+        task = self.executing()
+        self.assertEqual(task["state"], "executing")
+        quota = "本月额度已用完，下个月恢复为你服务。升级到加强套餐畅享更多额度。\n\n升级到加强套餐\nhttps://www.doubao.com/x"
+        after = self.relay.capture(self.relay.get_task(task["id"]), quota, "executor")
+        self.assertEqual(after["state"], "paused")
+        # 不能生成给 ChatGPT 的审阅草稿，而是把原班工单放回草稿等重发。
+        self.assertEqual(after["draft"]["target"], "executor")
+        self.assertIn("去改矿窑", after["draft"]["text"])
+        self.assertEqual(after["round"], 1)
+        self.assertIn("不算完成", after["reason"])
+
+    def test_unparsable_executor_reply_never_becomes_review(self):
+        task = self.executing()
+        after = self.relay.capture(self.relay.get_task(task["id"]), "我把矿窑看了一遍，感觉还行。", "executor")
+        self.assertEqual(after["state"], "paused")
+        self.assertEqual(after["draft"]["target"], "executor")
+        kinds = [e["kind"] for e in self.relay.events(after["id"])]
+        self.assertNotIn("repair", kinds)
+
+    def test_delivered_files_turn_abort_into_review(self):
+        """豆包干完活、最后一句才被额度顶掉：该走审阅，不该让人重跑。"""
+        self.relay.save_workflow(None, "带 CLI", self.link, "独立测试", [self.authorized], "manual", 3, 20, 40,
+                                 cli={"project": self.authorized, "session": ""})
+        setup = next(c for c in self.relay.workflows() if c["name"] == "带 CLI")
+        task = self.relay.capture(self.relay.start(setup, ""), "去改矿窑", "planner")
+        work = self.relay.copy_ready(task, cli=True)
+        output = Path(self.authorized) / ".ai-relay" / work["draft"]["id"] / "output"
+        output.mkdir(parents=True)
+        (output / "SL-06-执行报告.md").write_text("# 报告\n卵石改成实体了。", encoding="utf-8")
+        (output / "SL-06-对照.jpg").write_bytes(b"fake-jpg")
+        quota = "本月额度已用完，升级到加强套餐"
+        received = self.relay.cli_result(self.relay.get_task(work["id"]), "sess-1", quota, [], [])
+        after = self.relay.capture(received, quota, "executor")
+        self.assertEqual(after["state"], "draft")
+        self.assertEqual(after["draft"]["target"], "planner")
+        self.assertIn("卵石改成实体了", after["draft"]["text"])
+        self.assertEqual(sorted(f["name"] for f in after["draft"]["files"]),
+                         sorted(["SL-06-执行报告.md", "SL-06-对照.jpg"]))
+
+    def test_repairs_expose_backend_fixes_as_buttons(self):
+        """以前得开脚本收拾的动作，现在要能从界面点出来。"""
+        self.relay.save_workflow(None, "带 CLI-修复", self.link, "独立测试", [self.authorized], "manual",
+                                 3, 20, 40, cli={"project": self.authorized, "session": ""})
+        setup = next(c for c in self.relay.workflows() if c["name"] == "带 CLI-修复")
+        task = self.relay.capture(self.relay.start(setup, ""), "去改矿窑", "planner")
+        work = self.relay.copy_ready(task, cli=True)
+        quota = "本月额度已用完，升级到加强套餐"
+        received = self.relay.cli_result(self.relay.get_task(work["id"]), "sess-2", quota, [], [])
+        paused = self.relay.capture(received, quota, "executor")
+        # 草稿被清空（老任务的常见残局）时，界面上要能一键把原工单放回去。
+        paused = self.relay._change(paused, "cleared", {}, draft=None)
+        self.assertIn("restore_work", [r["key"] for r in self.relay.repairs(paused)])
+        restored = self.relay.apply_repair(paused, "restore_work")
+        self.assertEqual(restored["state"], "draft")
+        self.assertIn("去改矿窑", restored["draft"]["text"])
+
+        output = Path(self.authorized) / ".ai-relay" / work["draft"]["id"] / "output"
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "SL-06-执行报告.md").write_text("# 报告\n改完了", encoding="utf-8")
+        self.assertIn("to_review", [r["key"] for r in self.relay.repairs(restored)])
+        reviewed = self.relay.apply_repair(restored, "to_review")
+        self.assertEqual(reviewed["state"], "draft")
+        self.assertEqual(reviewed["draft"]["target"], "planner")
+        self.assertIn("改完了", reviewed["draft"]["text"])
+
+    def test_paused_round_can_be_resumed_with_an_auto_counter(self):
+        """自动续跑要能把暂停的活接回草稿，并在任务上记次数（没有次数就会无限重试）。"""
+        task = self.executing("guided")
+        paused = self.relay.executor_aborted(task, "豆包 15 分钟没有输出")
+        self.assertEqual(paused["state"], "paused")
+        self.assertEqual(paused["resume"], "draft")
+        resumed = self.relay.control(paused, "resume")
+        self.assertEqual(resumed["state"], "draft")
+        marked = self.relay._change(resumed, "auto_resumed", {"tries": 1}, auto_resume=1)
+        self.assertEqual(marked["auto_resume"], 1)
+        with self.assertRaises(ValueError):
+            self.relay._change(resumed, "auto_resumed", {}, not_a_field=1)
+
+    def test_manual_mode_still_recognises_accept(self):
+        task = self.executing("manual")
+        report = "我把矿窑改完了，报告在附件里。"
+        task = self.relay.capture(self.relay.get_task(task["id"]), report, "executor")
+        self.assertEqual(task["draft"]["target"], "planner")
+        task = self.relay.resolve(self.relay.copy_ready(task), True)
+        self.assertEqual(task["state"], "reviewing")
+        # 模型把换行写成反斜杠时，ACCEPT 也要认得出来，不能当返工指令。
+        accept = protocol.block("RELAY_CONTROL", f"ACTION=ACCEPT\n{self.ids(task)}").replace("\n", "\\\n")
+        after = self.relay.capture(self.relay.get_task(task["id"]), accept, "planner")
+        self.assertEqual(after["state"], "accepted")
+
+
+class AutoChainTests(unittest.TestCase):
+    """一张卡验收完，要能自己找到下一张卡，不用人一次一次点。"""
+
+    def setUp(self):
+        self.workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(self.workspace.cleanup)
+        root = Path(self.workspace.name)
+        authorized = root / "authorized"
+        authorized.mkdir()
+        self.relay = Relay(root / "store")
+        self.addCleanup(self.relay.db.close)
+        self.authorized = str(authorized)
+        self.relay.save_workflow(None, "链路", "https://chatgpt.com/c/6b0d69df-e948-83e8-b941-2f5a08ac6be1",
+                                "独立测试", [self.authorized], "guided", 3, 20, 40)
+        self.config = next(c for c in self.relay.workflows() if c["name"] == "链路")
+
+    def card(self, item_id, kind, title, parent="", status="design", position=1):
+        self.relay.save_item(self.config["id"], {"id": item_id, "type": kind, "title": title,
+                                                 "parent": parent, "status": status, "position": position})
+
+    def accepted(self, goal, item_id=None):
+        task = self.relay.start(self.config, goal, "planner", item_id)
+        # 直接在库里标成验收通过：这里只关心“验收完会不会接下一张”。
+        return self.relay._change(task, "accepted", {}, state="accepted")
+
+    def test_moves_to_next_slice_then_next_story_without_clicking(self):
+        self.card("US-01", "story", "故事一", status="backlog", position=1)
+        self.card("SL-01", "slice", "实现 · 一", "US-01", status="done", position=101)
+        self.card("SL-02", "slice", "实现 · 二", "US-01", position=102)
+        self.card("US-02", "story", "故事二", status="backlog", position=2)
+        self.card("SL-03", "slice", "实现 · 三", "US-02", position=103)
+
+        self.accepted("做完第一片")
+        nxt = self.relay.next_auto_item(self.config["id"])
+        self.assertEqual(nxt["id"], "SL-02")
+        ready = self.relay.promote_ready(nxt["id"])
+        self.assertEqual(ready["status"], "ready")
+        self.accepted("做完第二片", ready["id"])
+
+        # 故事一做完，自己跨到故事二的第一片，不用人换故事。
+        self.assertEqual(self.relay.next_auto_item(self.config["id"])["id"], "SL-03")
+        self.card("SL-03", "slice", "实现 · 三", "US-02", status="done", position=103)
+        self.assertIsNone(self.relay.next_auto_item(self.config["id"]))
+
+    def test_waits_when_a_card_is_blocked_or_stopped(self):
+        self.card("US-01", "story", "故事一", status="backlog", position=1)
+        self.card("SL-01", "slice", "实现 · 一", "US-01", position=101)
+        self.card("SL-02", "slice", "实现 · 二", "US-01", position=102)
+        self.accepted("做完第一片")
+        blocker = self.relay.get_item("SL-01")
+        self.relay.block_item("SL-01", "等美术给素材")
+        self.assertIsNone(self.relay.next_auto_item(self.config["id"]))
+        self.relay.unblock_item("SL-01")
+        self.assertEqual(self.relay.next_auto_item(self.config["id"])["id"], "SL-01")
+        # 人工停掉的卡不自己复活。
+        self.relay.promote_ready("SL-01")
+        task = self.relay.start(self.config, "人工喊停的那种", "planner", "SL-01")
+        self.relay._change(task, "stopped", {}, state="stopped")
+        self.assertIsNone(self.relay.next_auto_item(self.config["id"]))
+        self.assertIsNotNone(blocker)
+
+    def test_accept_does_not_close_the_next_card_that_never_ran(self):
+        """卡片被人工退回待执行（task_id 已清空）时，点验收通过不该把它关成 done。"""
+        self.card("US-01", "story", "故事一", status="backlog", position=1)
+        self.card("SL-01", "slice", "实现 · 一", "US-01", status="done", position=101)
+        self.card("SL-02", "slice", "实现 · 二", "US-01", status="ready", position=102)
+        task = self.relay.start(self.config, "跑第二片", "planner", "SL-02")
+        # 人把这张卡退回待执行：真机上这一步会把 task_id 清掉。
+        self.relay.save_item(self.config["id"],
+                             dict(self.relay.get_item("SL-02"), status="ready", task_id=""),
+                             event="item_sent_back")
+
+        self.relay.control(self.relay.get_task(task["id"]), "accepted")
+
+        back = self.relay.get_item("SL-02")
+        self.assertEqual(back["status"], "ready")
+        self.assertFalse(back.get("task_id"))
+
+
+class VerifyWindowLivenessTests(unittest.TestCase):
+    """验证窗口的存活判断必须在本机可信：判错一次，界面上的“关窗并重发”就永远不出现。"""
+
+    def test_a_running_process_counts_as_alive(self):
+        import chatgpt_web
+        self.assertTrue(chatgpt_web.ChatGPTWeb._alive(os.getpid()))
+
+    def test_a_missing_process_counts_as_dead(self):
+        import chatgpt_web
+        self.assertFalse(chatgpt_web.ChatGPTWeb._alive(999999))
+        self.assertFalse(chatgpt_web.ChatGPTWeb._alive(None))
+
+    def test_a_dead_window_handle_is_dropped_instead_of_blocking_dispatch(self):
+        import chatgpt_web
+        relay = Mock()
+        relay.directory = Path(tempfile.mkdtemp())
+        web = chatgpt_web.ChatGPTWeb(relay)
+        folder = relay.directory / "web-reads" / "x"
+        folder.mkdir(parents=True)
+        (folder / "usable.json").write_text(json.dumps({"usable": False, "at": time.time() * 1000}))
+        web.verify_file.write_text(json.dumps({"folder": str(folder), "pid": 999999, "at": time.time()}))
+        self.assertIsNone(web.verify_open())
+        self.assertFalse(web.verify_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
