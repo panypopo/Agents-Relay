@@ -89,7 +89,7 @@ TASK_FIELDS = {
     "resume", "last_failure", "item_id", "partial", "partial_turns", "round_extension",
     "total_extension", "cli_received", "revision", "manual_attention", "step_manual",
     "history_import", "chatgpt_import", "cli_disabled", "workflow", "notes", "auto_retry",
-    "auto_resume", "stop_reopens",
+    "auto_resume", "stop_reopens", "quota_until",
 }
 
 # 自动推进失败后的退避秒数：一轮比一轮长，避免刷屏式重试。
@@ -137,12 +137,45 @@ def aborted_reason(raw):
     return ""
 
 
+def dur_text(seconds):
+    """秒数转人话，报告和界面的“多久”用同一套写法。"""
+    total = max(0, int(seconds or 0))
+    if total < 60:
+        return f"{total}s"
+    minutes, seconds = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m{seconds:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m"
+
+
 def needs_human(task):
     """“这步必须人处理”只有一个判断，界面与自动循环都别再各写一套。"""
     if not task:
         return False
     return bool(task.get("manual_attention") or task.get("step_manual")
                 or task.get("state") in {"paused", "cli_unknown", "failed"})
+
+
+QUOTA_MARKS = ("RESOURCE_EXHAUSTED", "quota reached", "Individual quota", "额度已用完", "额度用尽")
+RESET_PATTERN = re.compile(r"resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?", re.I)
+
+
+def quota_delay(reason):
+    """执行端这句话是不是“额度没了”？是就返回还要等多少秒，不是返回 None。
+
+    额度耗尽是等一会儿就好的事，不能当“进程丢了”反复重跑：每重跑一次都在烧配额，
+    而且每次都必然撞同一堵墙。
+    """
+    text = reason or ""
+    if not any(mark.lower() in text.lower() for mark in QUOTA_MARKS):
+        return None
+    found = RESET_PATTERN.search(text)
+    if not found:
+        return 600
+    hours, minutes, seconds = (int(part or 0) for part in found.groups())
+    total = hours * 3600 + minutes * 60 + seconds
+    return total or 600
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"}
 # 规划端能直接吃短视频，但太大就传不上去；超过这个体积先退回让执行端压。
@@ -341,6 +374,223 @@ class Relay:
         return [dict(json.loads(row["data"]), id=row["id"], name=row["name"],
                      state=row["state"], revision=row["revision"]) for row in rows]
 
+    # ---------- 结项报告 ----------
+    #
+    # 项目收口后要能直接交出去一页东西：干了什么、花了多久、货在哪、还剩什么。
+    # 报告只写库里的事实（卡片、轮次、事件、时间、目录），不替执行端下内容结论。
+
+    def get_workflow(self, workflow_id):
+        row = self.db.execute("SELECT * FROM workflows WHERE id=?", (workflow_id,)).fetchone()
+        if row is None:
+            raise ValueError("没有这个工作流")
+        return dict(json.loads(row["data"]), id=row["id"], name=row["name"])
+
+    def report_file(self, workflow):
+        name = "".join(ch for ch in str(workflow.get("name") or "workflow")
+                       if ch not in '\\/:*?"<>|').strip() or "workflow"
+        folder = self.directory / "reports"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / f"{name}-{workflow['id'][:8]}.md"
+
+    def workflow_finished(self, workflow_id):
+        """所有切片都验收通过才算这个项目做完了；一张切片都没有不算。"""
+        items = [item for item in self.items(workflow_id) if not item.get("archived")]
+        slices = [item for item in items if item.get("type") == "slice"]
+        if not slices:
+            return False
+        latest = self._task_by_item(workflow_id)
+        return all(self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id)))
+                   for item in slices)
+
+    def _task_by_item(self, workflow_id):
+        """切片上不存 task_id，任务那侧才有 item_id：按卡片取最后一轮任务。"""
+        latest = {}
+        for task in self.get_tasks(workflow_id):
+            key = bare_id(str(task.get("item_id") or ""), workflow_id)
+            if not key:
+                continue
+            seen = latest.get(key)
+            if seen is None or (task.get("started") or 0) >= (seen.get("started") or 0):
+                latest[key] = task
+        return latest
+
+    def _slice_done(self, item, task):
+        if (item.get("status") or "") == "done":
+            return True
+        return bool(task) and task.get("state") == "accepted"
+
+    def finish_report(self, workflow_id, now=None):
+        """按库里的事实生成一份结项报告（Markdown），不判断内容好坏。"""
+        now = time.time() if now is None else now
+        workflow = self.get_workflow(workflow_id)
+        # 归档不等于没干过：结项报告要把归档的卡也算进来，否则交付表只剩没干的那几条。
+        items = self.items(workflow_id)
+        archived = [item for item in items if item.get("archived")]
+        tasks = {task["id"]: task for task in self.get_tasks(workflow_id)}
+        latest = self._task_by_item(workflow_id)
+        slices = [item for item in items if item.get("type") == "slice"]
+        # 归档切片有两类：并入父故事的旧细分（不算交付），和取消项目时收起的没做的活。
+        # 已经做完再归档的仍然算交付，否则取消过的项目会显示"一条切片都没有"。
+        scope = [item for item in slices
+                 if not item.get("archived")
+                 or self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id)))]
+        folded = [item for item in slices if item not in scope]
+        stories = sorted((item for item in items if item.get("type") == "story"),
+                         key=lambda item: item.get("position") or 0)
+        timing = self.timings(workflow_id, now)
+        started = min((task.get("started") or now) for task in tasks.values()) if tasks else None
+        last = max((task.get("finished") or task.get("round_at") or task.get("started") or 0)
+                   for task in tasks.values()) if tasks else None
+        done = sum(1 for item in scope
+                   if self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id))))
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
+        span = dur_text(timing.get("span")) if timing.get("span") else "—"
+        count = (f"{len(stories)} 条故事、{len(scope)} 条切片，验收通过 {done}/{len(scope)}；"
+                 if scope else f"{len(stories)} 条故事，还没有切片；")
+        if folded:
+            count += f"另有 {len(folded)} 条切片已并入父故事归档，不计入。"
+        if workflow.get("cancelled"):
+            count += ("项目已于 "
+                      + time.strftime("%Y-%m-%d %H:%M", time.localtime(float(workflow["cancelled"])))
+                      + " 取消，没做完的卡已收起。")
+        lines = [f"# 结项报告 · {workflow['name']}", "",
+                 f"生成时间：{stamp}　项目号：{workflow_id[:8]}", "",
+                 "## 一句话结论", "",
+                 f"{count}"
+                 f"共 {len(tasks)} 个任务，日历跨度 {span}，"
+                 f"执行耗时 {dur_text(timing.get('executor', 0))}，"
+                 f"审阅耗时 {dur_text(timing.get('review', 0))}。", ""]
+        bare_stories = [story for story in stories
+                        if not any(item.get("type") == "slice" and
+                                   bare_id(str(item.get("parent") or ""), workflow_id)
+                                   == bare_id(str(story["id"]), workflow_id) for item in scope)]
+        if bare_stories:
+            lines += [f"其中 {len(bare_stories)} 条故事还没拆切片（留在需求池）："
+                      + "、".join(bare_id(str(story["id"]), workflow_id) for story in bare_stories), ""]
+        if started:
+            lines += [f"起始：{time.strftime('%Y-%m-%d %H:%M', time.localtime(started))}　"
+                      f"收口：{time.strftime('%Y-%m-%d %H:%M', time.localtime(last or now))}", ""]
+        lines += ["## 范围与交付", "",
+                  "| 故事 | 切片 | 轮次 | 状态 | 最后动作 |", "| --- | --- | --- | --- | --- |"]
+        for story in stories:
+            bare = bare_id(str(story["id"]), workflow_id)
+            kids = sorted((item for item in slices
+                           if bare_id(str(item.get("parent") or ""), workflow_id) == bare),
+                          key=lambda item: item.get("position") or 0)
+            if not kids:
+                state = "取消" if story.get("cancelled") else story.get("status", "")
+                lines.append(f"| {bare} {story.get('title', '')} | 未拆切片 | 0 | {state} | — |")
+                continue
+            for kid in kids:
+                task = latest.get(bare_id(str(kid["id"]), workflow_id))
+                done = self._slice_done(kid, task)
+                if kid.get("archived") and not done:
+                    # 没做完又归档的只有两种：取消项目时收起的活，或并进父故事的旧细分。
+                    lines.append(f"| {bare} {story.get('title', '')} | "
+                                 f"{bare_id(str(kid['id']), workflow_id)} {kid.get('title', '')} | "
+                                 f"— | {'取消' if kid.get('cancelled') else '归档'} | — |")
+                    continue
+                status = "done" if done else self._item_status(kid, task)
+                label = dict(BOARD_COLUMNS).get(status, "")
+                state = label + ("（归档）" if kid.get("archived") else "")
+                round_no = (task or {}).get("round") or "—"
+                when = (task or {}).get("finished") or (task or {}).get("round_at") or (task or {}).get("started")
+                if task:
+                    # 验收任务不一定写 finished，退回该任务最后一个事件的时间更接近"最后动作"。
+                    tail = self.db.execute("SELECT MAX(at) FROM events WHERE task=?", (task.get("id"),)).fetchone()[0]
+                    when = max(filter(None, [when, tail]), default=None)
+                moment = time.strftime("%m-%d %H:%M", time.localtime(when)) if when else "—"
+                lines.append(f"| {bare} {story.get('title', '')} | "
+                             f"{bare_id(str(kid['id']), workflow_id)} {kid.get('title', '')} | "
+                             f"{round_no} | {state} | {moment} |")
+        lines += ["", "## 过程账", ""]
+        counted = self._event_counts([task["id"] for task in tasks.values()])
+        lines.append(f"- 任务 {len(tasks)} 个；返工 {counted.get('rework', 0)} 次，"
+                     f"暂停 {counted.get('paused', 0)} 次，人工停止 {counted.get('stopped', 0)} 次，"
+                     f"额度等待 {counted.get('quota_wait', 0)} 次")
+        if archived:
+            lines.append(f"- 归档卡片 {len(archived)} 条："
+                         + "、".join(f"{bare_id(str(item['id']), workflow_id)}" for item in archived))
+        blocked = [item for item in items if item.get("blocked")]
+        if blocked:
+            lines.append("- 仍有阻塞：" + "；".join(
+                f"{bare_id(str(item['id']), workflow_id)} {item.get('blocked_reason', '')}" for item in blocked))
+        lines += ["", "## 产物位置", ""]
+        roots = (workflow.get("roots") or [])
+        if roots:
+            lines.append(f"- 项目根：`{roots[0]}`")
+        runs = []
+        for task in sorted(tasks.values(), key=lambda t: t.get("started") or 0):
+            try:
+                runs.append((task.get("item_id"), self.run_id(task)))
+            except (KeyError, ValueError):
+                continue
+        seen_runs = set()
+        for item_id, run in runs:
+            if run in seen_runs:
+                continue
+            seen_runs.add(run)
+            lines.append(f"- {bare_id(str(item_id or ''), workflow_id) or '未挂卡'}："
+                         f"`.ai-relay\\{run}\\output`")
+        # 提醒只对没做完的卡有意义；做完的卡上留着的旧 warning 会让结项报告自打脸。
+        opens = [item for item in items if item.get("warning")
+                 and not item.get("archived")
+                 and not self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id)))]
+        lines += ["", "## 遗留与提醒", ""]
+        if workflow.get("cancelled"):
+            lines.append("- 项目已取消："
+                         + str(workflow.get("cancel_reason") or "用户取消本项目")
+                         + f"（{time.strftime('%Y-%m-%d %H:%M', time.localtime(float(workflow['cancelled'])))}）"
+                         + "，未完成的卡已全部收起，不再排队")
+        if opens:
+            for item in opens:
+                lines.append(f"- {bare_id(str(item['id']), workflow_id)}：{item.get('warning')}")
+        if not opens and not blocked:
+            lines.append("- 无未了事项。")
+        text = "\n".join(lines).strip() + "\n"
+        return {"workflow": workflow_id, "name": workflow["name"], "at": now, "text": text}
+
+    def _event_counts(self, task_ids):
+        """按任务把事件归成几类过程账，没任务就返回空。"""
+        if not task_ids:
+            return {}
+        marks = ",".join("?" for _ in task_ids)
+        rows = self.db.execute(
+            f"SELECT kind, COUNT(*) FROM events WHERE task IN ({marks}) GROUP BY kind", task_ids)
+        seen = {row[0]: row[1] for row in rows}
+        return {"rework": seen.get("rework", 0) + seen.get("rejected", 0),
+                "paused": seen.get("paused", 0),
+                "stopped": seen.get("stopped", 0),
+                "quota_wait": seen.get("quota_wait", 0)}
+
+    def write_report(self, workflow_id, now=None):
+        """生成并落盘，同时把路径记在工作流上，界面和命令行都能拿到。"""
+        report = self.finish_report(workflow_id, now)
+        path = self.report_file(self.get_workflow(workflow_id))
+        path.write_text(report["text"], encoding="utf-8")
+        data = self.get_workflow(workflow_id)
+        data.pop("id", None)
+        data.pop("name", None)
+        data["report"] = {"path": str(path), "at": report["at"],
+                          "sha256": digest(report["text"])}
+        with self.db:
+            self.db.execute("UPDATE workflows SET data=? WHERE id=?",
+                            (json.dumps(data, ensure_ascii=False), workflow_id))
+        return dict(report, path=str(path))
+
+    def saved_report(self, workflow_id):
+        data = self.get_workflow(workflow_id)
+        info = data.get("report") or {}
+        path = Path(info.get("path") or "")
+        if not info or not path.is_file():
+            return None
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        return {"workflow": workflow_id, "name": data.get("name"), "at": info.get("at"),
+                "path": str(path), "text": text}
+
     def get_setup(self, setup_id):
         row = self.db.execute("SELECT * FROM setups WHERE id=?", (setup_id,)).fetchone()
         if not row:
@@ -361,6 +611,10 @@ class Relay:
         existing = self.db.execute("SELECT data, revision FROM setups WHERE id=?", (setup_id,)).fetchone()
         revision = (existing["revision"] if existing else -1) + 1
         prepared = dict(data, id=setup_id, name=str(name).strip(), state=state, updated=time.time())
+        if state in {"scanning", "story_running", "design_running", "story_answer",
+                     "story_ready", "design_ready", "ready"}:
+            # 重新开跑或已出结果时清掉上一轮的报错；等待态（如浏览器被占）保留原因。
+            prepared["error"] = ""
         prepared.setdefault("created", time.time())
         with self.db:
             self.db.execute(
@@ -562,6 +816,8 @@ class Relay:
                 "blocked": bool(task and (task.get("manual_attention") or
                                           task.get("state") in {"paused", "cli_unknown"})),
                 "blocked_reason": (task or {}).get("reason") or "",
+                "cancelled": entry.get("cancelled"),
+                "cancel_reason": entry.get("cancel_reason") or "",
             })
             stored = self.items(entry["id"])
             visible = [item for item in stored if item.get("type") != "workflow"] or stored
@@ -585,7 +841,7 @@ class Relay:
         # 父子关系按“工作流 + 去前缀卡号”对，免得两个项目都有 US-01 时互相串。
         groups, loose = {}, []
         for card in cards:
-            if card["type"] != "slice":
+            if card["type"] != "slice" or card.get("archived"):
                 continue
             parent = str(card.get("parent") or "")
             owner = by_key.get((card["workflow"], bare_id(parent, card["workflow"]))) if parent else None
@@ -621,6 +877,17 @@ class Relay:
             board_cards.append(card)
         board_cards.extend(loose)
         cards = board_cards
+        # 轮到的故事却没切片：流程到这里就断了（next_auto_item 会直接跳过它）。
+        # 与其让卡安静地挂着“待拆成切片”，不如当场标成阻塞，说明断在哪。
+        stories = sorted((card for card in cards
+                          if card["type"] == "story" and not card.get("archived")),
+                         key=lambda card: card.get("position") or 0)
+        pending = [card for card in stories if card["status"] != "done"]
+        if pending and not pending[0].get("children"):
+            head = pending[0]
+            head["blocked"] = True
+            head["blocked_reason"] = head.get("blocked_reason") or (
+                "这条故事还没有切片，自动推进到这里会停：补上切片（设计里写 SL 行）才能继续")
         archived = [card for card in cards if card.get("archived")]
         cards = [card for card in cards if not card.get("archived")]
         cards.sort(key=lambda item: (
@@ -680,6 +947,95 @@ class Relay:
             item = self.move_item(item["id"], status, actor="human", approved=True,
                                   note=note, evidence=evidence)
         return item
+
+    def fill_queue(self, workflow_id):
+        """队列轮到一条没有切片的故事时，按一条切片补上，别让自动推进停在"待拆"。
+
+        设计阶段没给这条故事写 SL 行，流程就一直静默卡着——这里补一条整体切片，
+        并把它记成"自动拆"，免得日后看历史以为是设计产出。
+        """
+        items = [item for item in self.items(workflow_id) if not item.get("archived")]
+        latest = self._task_by_item(workflow_id)
+        stories = sorted((item for item in items if item.get("type") == "story"),
+                         key=lambda item: item.get("position") or 0)
+        slices = [item for item in items if item.get("type") == "slice"]
+        for story in stories:
+            bare = bare_id(str(story["id"]), workflow_id)
+            kids = [item for item in slices
+                    if bare_id(str(item.get("parent") or ""), workflow_id) == bare]
+            if kids:
+                if all(self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id)))
+                       for item in kids):
+                    continue
+                # 轮到这条了，它自己有片子，交给 next_auto_item 去挑。
+                return None
+            if self._slice_done(story, latest.get(bare)):
+                continue
+            return self.auto_slice(story)
+        return None
+
+    def auto_slice(self, story):
+        """给一条没切片的、轮到执行的故事补一条"整体交付"切片。"""
+        workflow_id = story["workflow"]
+        used = {bare_id(str(item["id"]), workflow_id)
+                for item in self.items(workflow_id) if item.get("type") == "slice"}
+        number = 1
+        while f"SL-{number:02d}" in used:
+            number += 1
+        title = str(story.get("title") or "未命名故事").split("（")[0].strip()
+        # 有些故事标题被写成「· P1 · 区域气候不同」，直接拼进切片标题会变成「实现 · · P1 · …」。
+        title = re.sub(r"^[·•\s]*(P[0-2]\s*[·:：-]\s*)?", "", title).strip(" ·•")
+        body = (story.get("body") or "").strip()
+        note = "> 这条切片由看板自动拆出：设计没为它提供 SL 行，先按一条整体交付推进。"
+        item = {
+            "id": f"SL-{number:02d}", "type": "slice", "title": f"实现 · {title}",
+            "parent": bare_id(str(story["id"]), workflow_id),
+            "priority": story.get("priority") or "P1", "status": "ready",
+            "position": 100 + number, "body": (body + "\n\n" + note).strip(),
+            "files": [], "tests": False, "warning": "自动拆切片：设计未提供 SL 行",
+        }
+        saved = self.save_item(workflow_id, item, event="slice_auto")
+        if story.get("blocked"):
+            self.unblock_item(story["id"], actor="system")
+        return saved
+
+    def _story_done(self, story):
+        """故事做完没有：看它名下切片；一条切片都没有就看卡片自己的状态。"""
+        workflow_id = story["workflow"]
+        bare = bare_id(str(story["id"]), workflow_id)
+        kids = [item for item in self.items(workflow_id)
+                if item.get("type") == "slice" and not item.get("archived")
+                and bare_id(str(item.get("parent") or ""), workflow_id) == bare]
+        if not kids:
+            return (story.get("status") or "") == "done"
+        latest = self._task_by_item(workflow_id)
+        return all(self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id)))
+                   for item in kids)
+
+    def cancel_workflow(self, workflow_id, reason="用户取消本项目"):
+        """取消整个项目：没做完的卡全部归档，剩下的故事不再排队，项目进收口。"""
+        workflow = self.get_workflow(workflow_id)
+        items = self.items(workflow_id)
+        latest = self._task_by_item(workflow_id)
+        closed = 0
+        for item in items:
+            if item.get("archived") or item.get("type") not in {"story", "slice"}:
+                continue
+            done = (self._story_done(item) if item.get("type") == "story"
+                    else self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id))))
+            extra = {} if done else {"cancelled": True}
+            self.save_item(workflow_id, dict(item, archived=True, warning="", **extra),
+                           event="archived" if done else "cancelled")
+            closed += 0 if done else 1
+        data = dict(workflow)
+        data.pop("id", None)
+        data.pop("name", None)
+        data["cancelled"] = time.time()
+        data["cancel_reason"] = str(reason).strip() or "用户取消本项目"
+        with self.db:
+            self.db.execute("UPDATE workflows SET data=? WHERE id=?",
+                            (json.dumps(data, ensure_ascii=False), workflow_id))
+        return {"workflow": workflow_id, "closed": closed, "reason": data["cancel_reason"]}
 
     def next_auto_item(self, workflow_id):
         """自动推进：按故事顺序找下一张该干的切片卡。
@@ -1102,6 +1458,174 @@ class Relay:
             "review": sum(row["review"] for row in report),
             "items": sorted(grouped.values(), key=lambda slot: slot["seconds"], reverse=True),
             "rows": report,
+        }
+
+    def settlement(self, workflow_id, now=None):
+        """结算界面用的一页账：范围、交付、耗时、过程账，全按库里的事实算。
+
+        和结项报告同源，只是换成图能直接用的结构：总时长拆成执行/审阅/等待，
+        故事级也各拆一份，前端拿去做环形图和横条。
+        """
+        now = time.time() if now is None else now
+        workflow = self.get_workflow(workflow_id)
+        timing = self.timings(workflow_id, now)
+        items = self.items(workflow_id)
+        latest = self._task_by_item(workflow_id)
+        slices = [item for item in items if item.get("type") == "slice"]
+        # 口径跟结项报告一致：没归档的 + 归档前已做完的算交付范围，取消时收起的算遗留。
+        scope = [item for item in slices
+                 if not item.get("archived")
+                 or self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id)))]
+        dropped = [item for item in slices if item not in scope]
+        stories = sorted((item for item in items if item.get("type") == "story"),
+                         key=lambda item: item.get("position") or 0)
+        by_story = {slot["id"]: slot for slot in timing.get("items") or []}
+
+        rows = []
+        for story in stories:
+            bare = bare_id(str(story["id"]), workflow_id)
+            kids = [item for item in slices
+                    if bare_id(str(item.get("parent") or ""), workflow_id) == bare]
+            live = [item for item in kids if item in scope]
+            done = sum(1 for item in live
+                       if self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id))))
+            slot = by_story.get(str(story["id"])) or {}
+            seconds = slot.get("seconds", 0.0)
+            executor = slot.get("executor", 0.0)
+            review = slot.get("review", 0.0)
+            rows.append({
+                "id": bare,
+                "title": story.get("title") or story.get("name") or bare,
+                "seconds": seconds,
+                "executor": executor,
+                "review": review,
+                "wait": max(0.0, seconds - executor - review),
+                "tasks": slot.get("tasks", 0),
+                "slices": len(live),
+                "done": done,
+                "cancelled": bool(story.get("cancelled")),
+                "state": "done" if live and done == len(live) else (
+                    "cancelled" if story.get("cancelled") else ("queue" if not live else "open")),
+            })
+        rows.sort(key=lambda row: row["seconds"], reverse=True)
+        total = timing.get("seconds", 0.0)
+        executor = timing.get("executor", 0.0)
+        review = timing.get("review", 0.0)
+        tasks = self.get_tasks(workflow_id)
+        counts = self._event_counts([task["id"] for task in tasks])
+        states = {}
+        for task in tasks:
+            states[task.get("state") or ""] = states.get(task.get("state") or "", 0) + 1
+        done_slices = sum(1 for item in scope
+                          if self._slice_done(item, latest.get(bare_id(str(item["id"]), workflow_id))))
+        rows_all = timing.get("rows") or []
+        started = min((row["started"] for row in rows_all), default=None)
+        finished = max((row["started"] + row["seconds"] for row in rows_all), default=None)
+        cli = dict(workflow.get("cli") or {})
+        kind = workflow.get("executor_type") or cli.get("type") or "doubao"
+        launched = self.db.execute(
+            "SELECT COUNT(*), MAX(e.at) FROM events e JOIN tasks t ON e.task=t.id "
+            "WHERE t.workflow=? AND e.kind='cli_started'", (workflow_id,)).fetchone()
+        runs = int(launched[0] or 0)
+        live_slices = [item for item in slices if not item.get("archived")]
+        closed = bool(workflow.get("cancelled")) or self.workflow_finished(workflow_id)
+        if not closed and not live_slices and not timing.get("running") and timing.get("tasks"):
+            # 老项目可能只有故事没有切片：任务跑完、卡片也收起了，就算收口，别一直挂"进行中"。
+            closed = True
+        return {
+            "id": workflow_id,
+            "name": workflow["name"],
+            "cancelled": workflow.get("cancelled"),
+            "archived": bool(items) and all(item.get("archived") for item in items),
+            "finished": closed,
+            "cancel_reason": workflow.get("cancel_reason") or "",
+            "report": workflow.get("report") or {},
+            "started": started,
+            "ended": finished,
+            "seconds": total,
+            "span": timing.get("span", 0.0),
+            "executor": executor,
+            "review": review,
+            "wait": max(0.0, total - executor - review),
+            "tasks": timing.get("tasks", 0),
+            "running": timing.get("running", 0),
+            "rounds": sum(int(task.get("round") or 1) for task in tasks),
+            "executor_info": {
+                "kind": kind,
+                "project": cli.get("project") or ((workflow.get("roots") or [""])[0]),
+                "session": cli.get("session") or "",
+                "model": cli.get("model") or "",
+                "runs": runs,
+                "last": launched[1],
+                "average": (executor / runs) if runs else 0.0,
+            },
+            "stories": rows,
+            "stories_done": sum(1 for row in rows if row["state"] == "done"),
+            "stories_total": len(rows),
+            "slices": len(scope),
+            "slices_done": done_slices,
+            "slices_dropped": len(dropped),
+            "states": states,
+            "marks": counts,
+            "at": now,
+        }
+
+    def settlements(self, now=None):
+        """库里所有项目的结算摘要，给「历史总结」用；明细再按项目单独取。"""
+        now = time.time() if now is None else now
+        projects = []
+        for workflow in self.workflows():
+            timing = self.timings(workflow["id"], now)
+            items = self.items(workflow["id"])
+            archived = bool(items) and all(item.get("archived") for item in items)
+            live_slices = [item for item in items
+                           if item.get("type") == "slice" and not item.get("archived")]
+            done = bool((workflow.get("report") or {}).get("at")) or bool(workflow.get("cancelled")) or archived
+            if not done and not live_slices and not timing.get("running") and timing.get("tasks"):
+                done = True
+            if not done and timing.get("tasks"):
+                try:
+                    done = self.workflow_finished(workflow["id"])
+                except (ValueError, KeyError):
+                    done = False
+            projects.append({
+                "id": workflow["id"],
+                "name": workflow["name"],
+                "cancelled": workflow.get("cancelled"),
+                "executor_kind": (workflow.get("executor_type")
+                                  or (workflow.get("cli") or {}).get("type") or "doubao"),
+                "seconds": timing.get("seconds", 0.0),
+                "span": timing.get("span", 0.0),
+                "executor": timing.get("executor", 0.0),
+                "review": timing.get("review", 0.0),
+                "tasks": timing.get("tasks", 0),
+                "running": timing.get("running", 0),
+                "finished": done,
+                "archived": archived,
+                "report": bool((workflow.get("report") or {}).get("path")),
+            })
+        projects.sort(key=lambda row: row["seconds"], reverse=True)
+        by_exec = {}
+        for row in projects:
+            slot = by_exec.setdefault(row["executor_kind"], {
+                "kind": row["executor_kind"], "projects": 0, "seconds": 0.0,
+                "exec_time": 0.0, "review": 0.0, "tasks": 0})
+            slot["projects"] += 1
+            slot["seconds"] += row["seconds"]
+            slot["exec_time"] += row["executor"]
+            slot["review"] += row["review"]
+            slot["tasks"] += row["tasks"]
+        return {
+            "projects": projects,
+            "executors": sorted(by_exec.values(), key=lambda slot: slot["seconds"], reverse=True),
+            "count": len(projects),
+            "closed": sum(1 for row in projects if row["finished"]),
+            "seconds": sum(row["seconds"] for row in projects),
+            "span": sum(row["span"] for row in projects),
+            "executor": sum(row["executor"] for row in projects),
+            "review": sum(row["review"] for row in projects),
+            "tasks": sum(row["tasks"] for row in projects),
+            "at": now,
         }
 
     def active_tasks(self):
@@ -1678,6 +2202,27 @@ class Relay:
     def cli_logs(self, task):
         return self.directory / "cli-runs" / task["draft"]["id"]
 
+    def run_id(self, task):
+        """任务这一轮的执行号（= 执行端草稿号），补收后 draft 会清空，只能从事件里翻。
+
+        只认执行端的投递：审阅草稿也有 id，拿错了会打开规划端的目录。
+        """
+        rows = self.db.execute(
+            "SELECT kind, data FROM events WHERE task=? AND kind IN ('cli_started', 'sent', 'web_started') "
+            "ORDER BY seq DESC", (task["id"],)).fetchall()
+        for row in rows:
+            try:
+                data = json.loads(row["data"] or "{}")
+            except ValueError:
+                continue
+            if row["kind"] == "web_started" and data.get("target") != "executor":
+                continue
+            if row["kind"] == "sent" and data.get("target") != "executor":
+                continue
+            if data.get("id"):
+                return str(data["id"])
+        return str((task.get("draft") or {}).get("id") or "")
+
     def read_doubao_history(self, config):
         binding = config["cli"]
         project = Path(binding["project"])
@@ -1766,8 +2311,41 @@ class Relay:
     def cli_problem(self, task, reason):
         if task["state"] != "cli_running":
             raise ValueError("此 CLI 任务已完成或已被人工接管")
+        delay = quota_delay(reason)
+        if delay is not None:
+            # 额度打完了：这不是“进程丢了”，重跑一百次也只会在同一面墙上撞。
+            # 挂成暂停，记下恢复时刻，到点自己接着跑。
+            minutes = max(1, round(delay / 60))
+            note = f"{executor_name(task.get('config'))} 额度已用尽，约 {minutes} 分钟后自动继续：{reason}"
+            return self._change(task, "quota_wait",
+                                {"reason": reason, "message_id": task["draft"]["id"], "delay": delay},
+                                state="paused", resume="draft", reason=note,
+                                quota_until=time.time() + delay)
         return self._change(task, "cli_problem", {"reason": reason, "message_id": task["draft"]["id"]},
                             state="cli_unknown", reason=reason)
+
+    def retry_now(self, task):
+        """人点了“重试自动/只这一步”：待核对和等额度的都算可重跑，别只回一句“不需要人工”。
+
+        复用本轮工单内容，但换一个新草稿 id，交付目录也跟着换新，旧产物不会被当成本轮结果。
+        """
+        state = task["state"]
+        if state in TERMINAL:
+            raise ValueError("任务已经结束，要改就重新开始一个任务")
+        if state in {"cli_running", "web_running", "pending"}:
+            raise ValueError("这一步正在跑，先停下再重跑")
+        if not task["config"].get("cli"):
+            raise ValueError(f"此工作流没有配置{executor_name(task.get('config'))}")
+        work = self.last_work(task)
+        if not work:
+            raise ValueError("找不到这一轮发给执行端的工单，无法重跑")
+        fresh = draft("executor", "work", work["text"], bool(work.get("approval")))
+        fresh["files"] = list(work.get("files") or [])
+        return self._change(task, "rerun", {"message_id": work.get("id"), "state": state},
+                            state="draft", draft=fresh, reason="", resume="",
+                            manual_attention=False, auto_resume=0, auto_retry=0, step_manual=False,
+                            cli_disabled=False, round_at=time.time(), round_extension=0,
+                            quota_until=0)
 
     def cli_resume(self, task, note=""):
         """补充信息后，把待核对/运行中的任务拉回 cli_running，等新进程的回执。"""

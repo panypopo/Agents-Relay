@@ -80,6 +80,18 @@ class ChatGPTWeb(PlannerAdapter):
     def poll_idle(self):
         # 没在跑的投递不能攥着锁：否则下一条投递永远报“专用浏览器正在使用”，
         # 自动重试还会无限循环。进程没了、也没挂任务，就把锁放掉。
+        if self.lock is not None and not self.setup and self.task_id is not None:
+            # 挂着的那条任务已经不是“正在投网页”了（被停、被接管、被丢弃）：
+            # 锁还攥着的话，后面每一条投递都会撞“正在使用”，只能重启程序。
+            try:
+                task = self.relay.get_task(self.task_id)
+            except (KeyError, ValueError, OSError):
+                task = None
+            if not task or task.get("state") != "web_running":
+                if self.process is not None and self.process.poll() is None:
+                    stop(self.process)
+                self.release()
+                return
         if self.lock is not None and not self.setup and self.task_id is None:
             if self.process is None or self.process.poll() is not None:
                 self.release()

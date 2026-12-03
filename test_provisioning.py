@@ -106,6 +106,34 @@ class ProvisioningTests(unittest.TestCase):
         self.assertEqual(slices[0]["parent"], "US-01")
         self.assertTrue(validate_design(DESIGN, story["stories"])["ok"])
 
+    def test_setup_uses_chosen_executor_and_defaults_to_doubao(self):
+        from cli_dispatch import AntigravityDispatch, DoubaoDispatch
+
+        default_id = provisioning.create(self.data, "默认立项", "收集需求", str(self.project))
+        relay = Relay(self.data)
+        try:
+            self.assertEqual(relay.get_setup(default_id)["executor_type"], "doubao")
+        finally:
+            relay.db.close()
+        picked_id = provisioning.create(self.data, "agy立项", "收集需求", str(self.project),
+                                        executor_type="antigravity")
+        relay = Relay(self.data)
+        try:
+            self.assertEqual(relay.get_setup(picked_id)["executor_type"], "antigravity")
+        finally:
+            relay.db.close()
+        runner = provisioning.Provisioner(self.data, picked_id, planner=FakePlanner())
+        self.addCleanup(runner.close)
+        self.assertIsInstance(runner.executor, AntigravityDispatch)
+        default_runner = provisioning.Provisioner(self.data, default_id, planner=FakePlanner())
+        self.addCleanup(default_runner.close)
+        self.assertIsInstance(default_runner.executor, DoubaoDispatch)
+
+    def test_unknown_executor_is_rejected(self):
+        with self.assertRaises(ValueError):
+            provisioning.create(self.data, "乱填立项", "收集需求", str(self.project),
+                                executor_type="codex")
+
     def test_provisioning_creates_workflow_and_items(self):
         setup_id = provisioning.create(self.data, "村庄立项", "让村口可交互", str(self.project))
         runner = provisioning.Provisioner(self.data, setup_id,

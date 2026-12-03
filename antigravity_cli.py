@@ -23,7 +23,9 @@ from pathlib import Path
 
 from doubao_cli import file_sha256, valid_session
 
-MAX_INPUT_CHARS = 12_000
+# 提示词是作为 -p 的参数走命令行的，Windows 整条命令行上限是 32767 个 UTF-16 字符，
+# 这里留出程序路径、其它开关和参数的余量。早先按 12000 卡，实测立项底稿 17k 就被误杀。
+MAX_INPUT_CHARS = 24_000
 MAX_INPUT_BYTES = 64 * 1024
 MAX_EVENT_BYTES = 32 * 1024 * 1024
 MAX_BLOB_BYTES = 8 * 1024 * 1024

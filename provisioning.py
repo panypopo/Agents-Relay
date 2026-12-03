@@ -17,8 +17,8 @@ from relay import Relay, uid
 
 
 STAGES = {
-    "draft": "待扫描", "scanning": "扫描项目", "story_running": "豆包收故事",
-    "story_answer": "等待回答", "story_ready": "故事待确认", "story_wait": "等豆包空闲",
+    "draft": "待扫描", "scanning": "扫描项目", "story_running": "执行端收故事",
+    "story_answer": "等待回答", "story_ready": "故事待确认", "story_wait": "等执行端空闲",
     "design_running": "ChatGPT 做设计", "design_repair": "补设计", "design_wait": "等浏览器空闲",
     "design_ready": "设计待确认", "ready": "已创建", "failed": "失败",
     "cancelled": "已取消",
@@ -43,7 +43,7 @@ def _write(path, text):
     temporary.replace(path)
 
 
-def create(directory, name, goal, project, *, auto_continue=True):
+def create(directory, name, goal, project, *, auto_continue=True, executor_type="doubao"):
     relay = Relay(directory)
     try:
         if not name.strip() or not goal.strip():
@@ -52,6 +52,7 @@ def create(directory, name, goal, project, *, auto_continue=True):
             raise ValueError("已经有同名工作流，换一个名称")
         if any(item["name"] == name.strip() for item in relay.setups()):
             raise ValueError("已经有同名立项，换一个名称")
+        kind = _executor_kind(executor_type)
         scan = project_scan.scan(project, name, goal)
         setup_id = uid()
         folder = relay.setup_dir(setup_id)
@@ -63,7 +64,7 @@ def create(directory, name, goal, project, *, auto_continue=True):
         setup = {
             "project": scan["root"], "goal": goal, "roots": [scan["root"]],
             "mode": "guided", "rounds": 5, "round_minutes": 120, "total_minutes": 480,
-            "planner_type": "chatgpt", "executor_type": "doubao",
+            "planner_type": "chatgpt", "executor_type": kind,
             "auto_continue": bool(auto_continue), "profile_path": str(folder / "profile.md"),
             "profile_sha256": sha(profile), "stack": scan["stack"], "commands": scan["commands"],
             "questions": [], "error": "", "workflow_id": "",
@@ -72,6 +73,23 @@ def create(directory, name, goal, project, *, auto_continue=True):
         return setup_id
     finally:
         relay.db.close()
+
+
+def _executor_kind(value):
+    """立项时选的执行端：只接受已启用的，缺省仍走豆包。"""
+    import runtime
+    kind = str(value or "").strip() or "doubao"
+    entry = runtime.EXECUTORS.get(kind) or {}
+    if not entry.get("enabled") or not entry.get("factory"):
+        raise ValueError(f"这个执行端还没启用：{kind}")
+    return kind
+
+
+def _executor_for(relay, setup):
+    import runtime
+    entry = runtime.EXECUTORS.get(runtime.executor_kind(setup)) or {}
+    factory = entry.get("factory")
+    return factory(relay) if entry.get("enabled") and factory else DoubaoDispatch(relay)
 
 
 def _append_event(relay, setup, kind, detail=""):
@@ -87,7 +105,8 @@ class Provisioner:
         self.setup_id = setup_id
         self.folder = self.relay.setup_dir(setup_id)
         self.planner = planner or ChatGPTWeb(self.relay)
-        self.executor = executor or DoubaoDispatch(self.relay)
+        # 立项时选了哪个执行端就用哪个：故事和方案都交给它，后面跑切片也接这同一个。
+        self.executor = executor or _executor_for(self.relay, self.relay.get_setup(setup_id))
         self.busy = False
 
     def close(self):
@@ -98,6 +117,9 @@ class Provisioner:
             setup = self.relay.get_setup(self.setup_id)
             if setup["state"] in {"ready", "cancelled"}:
                 return setup
+            if setup.get("error") and setup["state"] not in {"failed", "cancelled"}:
+                # 重试时把上一轮的报错清掉，别让卡片一边转一边挂旧红字。
+                setup = self.relay.update_setup(self.setup_id, error="")
             if setup["state"] == "scanning":
                 setup = self._scan(setup)
             for _ in range(4):
@@ -139,7 +161,7 @@ class Provisioner:
         profile = (self.folder / "profile.md").read_text(encoding="utf-8")
         prompt = setup_prompts.story_prompt(setup["name"], setup["goal"], profile)
         _append_event(self.relay, setup, "story_start",
-                      "续写已有豆包会话" if (setup.get("doubao") or {}).get("session") else "新开豆包会话")
+                      "续写已有执行端会话" if (setup.get("doubao") or {}).get("session") else "新开执行端会话")
         session = str((setup.get("doubao") or {}).get("session") or "")
         result = self.executor.bootstrap(prompt, setup["project"], self.folder / "doubao", session=session)
         raw = str(result.get("text") or "")
@@ -148,7 +170,7 @@ class Provisioner:
         if session or raw.strip():
             self.relay.update_setup(self.setup_id, doubao=doubao)
         if not raw.strip():
-            raise ValueError("豆包没有返回故事正文")
+            raise ValueError("执行端没有返回故事正文")
         parsed = setup_prompts.parse_story(raw)
         version = int(setup.get("story_version") or 0) + 1
         path = self.folder / "story" / f"v{version}.md"
@@ -326,7 +348,7 @@ class Provisioner:
             return self.relay.get_setup(self.setup_id)
         raw = str(result.get("text") or "")
         if not raw.strip():
-            raise ValueError("豆包没有返回更新后的故事")
+            raise ValueError("执行端没有返回更新后的故事")
         parsed = setup_prompts.parse_story(raw)
         version = int(setup.get("story_version") or 1) + 1
         path = self.folder / "story" / f"v{version}.md"

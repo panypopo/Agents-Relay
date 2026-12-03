@@ -322,9 +322,15 @@ def _is_test_path(path):
 
 
 def compact_design(text, stories):
-    """兜底收敛：不管模型写多长，只抽出 US→文件 与 US→测试，拼成固定两节的极简设计。"""
+    """兜底收敛：只抽出 US→文件 与 US→测试，拼成固定两节的极简设计。
+
+    已经写好的切片必须原样带过来：早先这里只按 P0 故事各生成一条，P1/P2 的切片
+    连同 P0 的细分一起被压没了，看板上就剩下一堆「待拆成切片」的死卡。
+    """
     segments = _segments(text)
-    rows, slices = [], []
+    rows, extra = [], []
+    kept = _pipe_slices(_lines(text))[:SLICE_LIMIT]
+    covered = {item.get("parent") for item in kept}
     for story in stories:
         found = segments.get(story["id"], [])
         paths = []
@@ -340,11 +346,12 @@ def compact_design(text, stories):
         if main:
             shown = "、".join(files[:2]) if files else ""
             rows.append(f"- {story['id']} | {shown or main} | {check}")
-            if story["priority"] == "P0":
-                slices.append(f"- SL-{len(slices) + 1:02d} | {story['id']} | P0 | "
-                              f"{story['title'][:40]} | {main} | {check} | 无")
+            if story["priority"] == "P0" and story["id"] not in covered:
+                extra.append(f"- SL-{len(kept) + len(extra) + 1:02d} | {story['id']} | P0 | "
+                             f"{story['title'][:40]} | {main} | {check} | 无")
     if not rows:
         return ""
+    slices = [item["body"] for item in kept] + extra
     body = ["## 映射"] + rows + ["## 切片"] + slices
     return "\n".join(body).strip() + "\n"
 

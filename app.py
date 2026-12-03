@@ -102,6 +102,7 @@ EVENTS = {
     "partial": "登记部分发送并停止", "extended": "延长时限",
     "cli_started": "投递执行端", "cli_problem": "执行端待核对", "cli_takeover": "接管执行端结果",
     "cli_bound": "启动即绑定会话",
+    "quota_wait": "执行端额度用尽 · 等恢复", "quota_resume": "额度已恢复，接着跑",
     "cli_enabled": "恢复执行端自动发送",
     "web_started": "投递网页端", "web_problem": "网页端待核对",
     "web_fill_started": "填入网页端", "web_filled": "已填入网页端",
@@ -816,7 +817,61 @@ class App:
             "labels": labels, "history": history, "latest": latest,
             "board": self.web_board(), "setups": self.web_setups(),
             "timing": self.web_timing(),
+            "settlements": self.web_settlements(),
+            "report": self.web_report(),
+            "report_ready": self.report_ready(),
         }
+
+    def report_ready(self):
+        """项目是不是已经全部验收——界面据此决定要不要露「生成结项报告」。"""
+        if not self.workflow:
+            return False
+        try:
+            return bool(self.relay.workflow_finished(self.workflow["id"]))
+        except (OSError, ValueError, KeyError):
+            return False
+
+    def web_report(self):
+        """当前项目的结项报告；文件没变就不重复读盘。"""
+        if not self.workflow:
+            return None
+        key = self.workflow["id"]
+        cache = getattr(self, "report_cache", None)
+        if cache is None:
+            cache = self.report_cache = {}
+        try:
+            saved = self.relay.saved_report(key)
+        except (OSError, ValueError, KeyError):
+            return None
+        if not saved:
+            cache.pop(key, None)
+            return None
+        try:
+            stamp = Path(saved["path"]).stat().st_mtime
+        except OSError:
+            stamp = 0
+        hit = cache.get(key)
+        if hit and hit[0] == stamp:
+            return hit[1]
+        cache[key] = (stamp, saved)
+        return saved
+
+    def maybe_finish_reports(self, now):
+        """项目一收口就自动出一份结项报告，不用等人想起这件事。"""
+        if now < getattr(self, "report_at", 0):
+            return
+        self.report_at = now + 120
+        for config in self.relay.workflows():
+            if (config.get("report") or {}).get("path"):
+                continue
+            try:
+                if not self.relay.workflow_finished(config["id"]):
+                    continue
+                report = self.relay.write_report(config["id"])
+            except (OSError, ValueError, KeyError) as error:
+                self.debug_note(f"结项报告没写成：{error}")
+                continue
+            self.debug_note(f"项目收口，已生成结项报告：{config['name']} → {report['path']}")
 
     def web_timing(self):
         """耗时统计：算一次要扫全部事件，缓存 20 秒，别每个 tick 都重扫。"""
@@ -832,6 +887,40 @@ class App:
             return self.timing or {}
         self.timing_at = now
         return self.timing
+
+    def web_settlements(self):
+        """全库结算摘要：历史项目也要能看，所以不只算当前选中的那个。"""
+        now = time.time()
+        cache = getattr(self, "settle_list", None)
+        if cache and now - cache[0] < 60:
+            return cache[1]
+        try:
+            data = self.relay.settlements(now)
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            return cache[1] if cache else {"projects": [], "count": 0}
+        labels = {kind: item.get("label", kind) for kind, item in runtime.EXECUTORS.items()}
+        for row in data.get("projects") or []:
+            row["executor_label"] = labels.get(row.get("executor_kind"), row.get("executor_kind") or "")
+        for row in data.get("executors") or []:
+            row["label"] = labels.get(row.get("kind"), row.get("kind") or "")
+        self.settle_list = (now, data)
+        return data
+
+    def web_settlement(self, workflow_id):
+        """单个项目的结算明细（故事级耗时、过程账），缓存 30 秒。"""
+        if not workflow_id:
+            raise ValueError("没带项目号")
+        now = time.time()
+        cache = getattr(self, "settle_detail", None) or {}
+        hit = cache.get(workflow_id)
+        if hit and now - hit[0] < 30:
+            return hit[1]
+        data = self.relay.settlement(workflow_id, now)
+        data["executor_info"]["label"] = runtime.EXECUTORS.get(
+            data["executor_info"].get("kind"), {}).get("label", data["executor_info"].get("kind") or "")
+        cache[workflow_id] = (now, data)
+        self.settle_detail = cache
+        return data
 
     def web_challenge(self, task):
         """网页停在人机验证时，界面要直接说清“去点一下”，而不是一句“发送失败”。"""
@@ -1185,6 +1274,16 @@ class App:
         if cmd == "gather":
             self.gather_files()
             return None
+        if cmd == "open_output":
+            return {"notice": self.open_output(str(payload.get("id") or ""))}
+        if cmd == "report":
+            return self.web_report_action(str(payload.get("action") or "make"),
+                                          str(payload.get("id") or ""))
+        if cmd == "settle":
+            return {"settlement": self.web_settlement(
+                str(payload.get("id") or (self.workflow or {}).get("id") or ""))}
+        if cmd == "cancel":
+            return self.web_cancel_workflow(str(payload.get("id") or payload.get("workflow") or ""))
         if cmd == "export":
             return self.web_export()
         if cmd == "board":
@@ -1232,6 +1331,9 @@ class App:
                 "questions": [q for q in item.get("questions") or []],
                 "blocking": item.get("blocking") or [],
                 "story": (item.get("story") or {}).get("summary", ""),
+                "executor": item.get("executor_type") or "doubao",
+                "executor_label": runtime.EXECUTORS.get(
+                    item.get("executor_type") or "doubao", {}).get("label", "豆包 CLI"),
                 "has_design": bool(item.get("design")),
                 "workflow_id": item.get("workflow_id") or "",
                 "running": item["id"] in getattr(self, "setup_running", set()),
@@ -1241,7 +1343,8 @@ class App:
     def web_new_setup(self, payload):
         result = provisioning.create(self.relay.directory, str(payload.get("name") or "").strip(),
                                      str(payload.get("goal") or "").strip(),
-                                     str(payload.get("project") or "").strip())
+                                     str(payload.get("project") or "").strip(),
+                                     executor_type=str(payload.get("executor_type") or "doubao"))
         self.refresh_setups(force=True)
         self.run_setup(result)
         return result
@@ -1295,6 +1398,14 @@ class App:
 
     def retry_attention(self):
         task = self.actual_task()
+        if task.get("state") in {"cli_unknown", "failed"} or (task.get("state") == "paused"
+                                                             and task.get("quota_until")):
+            # 待核对/等额度也是“没跑成”，人点重试就该真重跑，不能回一句“不需要人工”。
+            self.auto_fail[task["id"]] = 0
+            self.auto_next[task["id"]] = 0
+            self.task = self.relay.retry_now(task)
+            self.refresh()
+            return
         if task.get("state") == "paused":
             # 暂停的任务点“重试自动”就是继续跑；clear_attention 不会把它从暂停里拉出来。
             self.task = self.relay.control(task, "resume")
@@ -1309,6 +1420,14 @@ class App:
 
     def step_manual(self):
         task = self.actual_task()
+        if task.get("state") in {"cli_unknown", "failed"}:
+            # 同上：这一步重跑，跑完的下一步仍按“手动”接着走。
+            self.auto_fail[task["id"]] = 0
+            self.auto_next[task["id"]] = 0
+            self.task = self.relay._change(self.relay.retry_now(task), "step_manual", {},
+                                           step_manual=True)
+            self.refresh()
+            return
         if task.get("state") == "paused":
             # 暂停时“只这一步手动”= 用人工模式接着做这一步。
             self.task = self.relay.control(task, "manual")
@@ -2116,6 +2235,10 @@ class App:
             now = time.monotonic()
             if now >= self.cleanup_at:
                 self.cleanup_files()
+            try:
+                self.maybe_finish_reports(now)
+            except Exception as error:  # 报告写不出来不能拖垮整轮 tick
+                self.debug_note(f"结项报告步骤异常：{error}")
             for task in self.relay.active_tasks():
                 try:
                     planner = self.planner_for(task["config"])
@@ -2200,6 +2323,8 @@ class App:
                     continue
                 if run_mode(latest.get("config") or config) != "auto":
                     continue
+                # 轮到一条没切片的故事就先补一条，否则这条链永远“暂无待执行切片”。
+                self.relay.fill_queue(config["id"])
                 if self.relay.next_auto_item(config["id"]):
                     return latest
             except (ValueError, KeyError, IndexError):
@@ -2217,15 +2342,18 @@ class App:
         if now < self.auto_chain_at:
             return False
         task = getattr(self, "chain_pending", None) or self.actual_task()
-        if not task or task.get("state") != "accepted":
-            # 重启或切了工作流时，“已经验收但还没接下一张”的链要从库里捞回来，
-            # 不能因为没人点一下就一直停在那。
-            task = self.accepted_backlog()
+        auto_ready = bool(task) and task.get("state") == "accepted" \
+            and run_mode(task.get("config") or {}) == "auto"
+        if not auto_ready:
+            # 当前选中的可能是别的项目（甚至手动项目）：自动链不能因此停摆，
+            # 要从库里把“验收完但还没接下一张”的自动工作流捞回来。
+            task = self.accepted_backlog() or task
         if not task or task.get("state") != "accepted":
             return False
         if run_mode(task.get("config") or {}) != "auto":
             return False
         workflow = task.get("config") or self.workflow
+        self.relay.fill_queue(workflow["id"])
         item = self.relay.next_auto_item(workflow["id"])
         if not item:
             self.chain_pending = None
@@ -2285,6 +2413,15 @@ class App:
         """自动模式：仍用同一套协议和草稿，只替用户点发送、取回复。"""
         if task.get("step_manual"):
             return self.relay.expire(task)
+        quota_until = float(task.get("quota_until") or 0)
+        if quota_until:
+            # 执行端额度耗尽：到点之前一次都别再试，试一次就是白撞一次墙。
+            if time.time() < quota_until:
+                return self.relay.expire(task)
+            task = self.relay._change(task, "quota_resume", {"waited": int(time.time() - quota_until)},
+                                      state="draft" if task["state"] == "paused" else task["state"],
+                                      resume="", reason="", quota_until=0, auto_resume=0, auto_retry=0)
+            self.debug_note(f"额度恢复，接着跑 {task['id']}")
         state, task_id = task["state"], task["id"]
         if state == "draft":
             return self.auto_dispatch(task, now)
@@ -3440,6 +3577,70 @@ class App:
         except OSError as error:
             messagebox.showwarning("打开附件", str(error), parent=self.root)
 
+    def open_output(self, task_id):
+        """任务页和耗时表里的「目录」：直接开这一轮固定的 output 目录。"""
+        task = self.relay.get_task(task_id)
+        project = str((task.get("config") or {}).get("cli", {}).get("project") or "")
+        if not project or not Path(project).is_dir():
+            raise ValueError("这个任务没绑执行端项目目录，找不到输出目录")
+        run = self.relay.run_id(task)
+        if not run:
+            raise ValueError("这个任务还没投递过，没有输出目录")
+        target = Path(project) / ".ai-relay" / run / "output"
+        target.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(target))
+        return f"已打开输出目录：{target}"
+
+    def web_cancel_workflow(self, workflow_id):
+        """取消一个项目：先把在跑的收口，再把没做完的卡收起，队列里不再排它。"""
+        if not workflow_id:
+            raise ValueError("没给要取消的项目")
+        workflow = self.relay.get_workflow(workflow_id)
+        stopped = 0
+        for task in self.relay.active_tasks():
+            if task.get("workflow") != workflow_id:
+                continue
+            try:
+                if task.get("state") == "web_running":
+                    self.planner_for(task.get("config")).cancel(task, "项目已取消")
+                elif task.get("state") in {"cli_running", "cli_unknown"}:
+                    self.executor_for(task.get("config")).cancel(task, "项目已取消")
+                self.relay.control(self.relay.get_task(task["id"]), "stopped")
+                stopped += 1
+            except (OSError, ValueError, KeyError) as error:
+                self.debug_note(f"取消项目时收口任务失败 {task['id']}：{error}")
+        result = self.relay.cancel_workflow(workflow_id)
+        try:
+            # 取消也是收口：把结项报告重出一份，把"已取消"写进遗留项。
+            self.relay.write_report(workflow_id)
+            self.report_cache = {}
+        except (OSError, ValueError) as error:
+            self.debug_note(f"取消项目后写报告失败：{error}")
+        if self.workflow and self.workflow["id"] == workflow_id:
+            self.task = None
+        self.refresh()
+        return {"notice": f"已取消「{workflow['name']}」：收起 {result['closed']} 张卡"
+                          + (f"、停下 {stopped} 个任务" if stopped else ""),
+                "closed": result["closed"]}
+
+    def web_report_action(self, action, workflow_id=""):
+        """结项报告：生成/重生成，或直接把文件打开。带 id 就对那个项目动手，不要求先切过去。"""
+        target = workflow_id or (self.workflow or {}).get("id")
+        if not target:
+            raise ValueError("先选一个项目")
+        name = self.relay.get_workflow(target)["name"]
+        if action in {"make", "write", "regen"}:
+            report = self.relay.write_report(target)
+            self.report_cache = {}
+            self.debug_note(f"已生成结项报告：{name} → {report['path']}")
+            self.refresh()
+            return {"notice": f"结项报告已写到 {report['path']}", "path": report["path"]}
+        saved = self.relay.saved_report(target)
+        if not saved:
+            raise ValueError("这个项目还没有结项报告，先点「生成结项报告」")
+        os.startfile(saved["path"])
+        return {"notice": f"已打开结项报告：{saved['path']}", "path": saved["path"]}
+
     def remove_file(self):
         indexes = self.attachments.curselection()
         if indexes:
@@ -3626,6 +3827,28 @@ def main():
     parser.add_argument("--ui", choices=["web", "tk"], default="web",
                         help="web：桌面只留一个网页窗口（与手机同一套界面，默认）；tk：旧窗口")
     options = parser.parse_args()
+    # 后台一挂就没人知道为什么：把硬崩溃（C 扩展/内存越界）和未捕获异常都写进 crash.log。
+    crash = options.data_dir / "crash.log"
+    crash.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import faulthandler
+        faulthandler.enable(file=crash.open("a", encoding="utf-8"), all_threads=True)
+    except (OSError, ValueError):
+        pass
+
+    def record(kind, exc, tb):
+        import traceback as _trace
+        try:
+            with crash.open("a", encoding="utf-8") as handle:
+                handle.write(f"\n{time.strftime('%Y-%m-%d %H:%M:%S')} {kind}\n")
+                handle.write("".join(_trace.format_exception(exc, exc, tb)))
+        except OSError:
+            pass
+
+    sys.excepthook = lambda kind, exc, tb: record("未捕获异常", exc, tb)
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = lambda args: record(
+            "线程异常", args.exc_value, args.exc_traceback or args.exc_value.__traceback__)
     lock = single_instance(options.data_dir)
     if lock is None:
         # 再点一次图标 = 想看到界面，不是想听一句“已经在运行”。

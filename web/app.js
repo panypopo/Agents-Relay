@@ -307,6 +307,7 @@
         <span class="lanemeta" title="${esc(f.blocked_reason || '')}">${esc(meta)}</span>
         <div class="grow"></div>
         ${laneAction(lane)}
+        <button class="ghost xs" data-cmd="cancelwf" data-id="${esc(f.workflow)}" title="取消整个项目：没做完的卡全部收起，不再排队">取消</button>
         <button class="ghost xs" data-cmd="foldlane" data-id="${esc(f.workflow)}" title="${shut ? '展开这条泳道' : '收起这条泳道'}">${shut ? '▸' : '▾'}</button>
       </header>
       ${shut ? '' : laneCells(lane)}
@@ -361,18 +362,244 @@
           <td>${esc(TIMING_STATE[r.state] || r.state)}</td>
           <td>${durText(r.seconds)}</td>
           <td>${durText(r.executor)}</td>
-          <td>${durText(r.review)}</td></tr>`).join('');
+          <td>${durText(r.review)}</td>
+          <td><button class="ghost xs" data-cmd="open_output" data-id="${esc(r.id)}">目录</button></td></tr>`).join('');
       return `<details class="tim" ${mine.some((r) => r.running) ? 'open' : ''}>
         <summary><b>${esc(it.title || '未挂故事')}</b>
           <span class="muted">${durText(it.seconds)} · ${it.done}/${it.tasks} 个任务 · 执行 ${durText(it.executor)} · 审阅 ${durText(it.review)}</span></summary>
-        <table><thead><tr><th>任务</th><th>目标</th><th>状态</th><th>总耗时</th><th>执行</th><th>审阅</th></tr></thead>
+        <table><thead><tr><th>任务</th><th>目标</th><th>状态</th><th>总耗时</th><th>执行</th><th>审阅</th><th>目录</th></tr></thead>
         <tbody>${body}</tbody></table>
       </details>`;
     }).join('');
     return `<div class="card">
-        <h2 style="margin:0 0 4px">耗时统计</h2>
-        <div class="muted">项目累计 ${durText(t.seconds)} · 日历跨度 ${durText(t.span)} · ${t.tasks} 个任务（${t.running} 个在跑）· 执行 ${durText(t.executor)} · 审阅 ${durText(t.review)}</div>
+        <div class="row">
+          <div class="grow"><h2 style="margin:0 0 4px">耗时统计</h2>
+            <div class="muted">当前项目 ${durText(t.seconds)} · 日历跨度 ${durText(t.span)} · ${t.tasks} 个任务（${t.running} 个在跑）· 执行 ${durText(t.executor)} · 审阅 ${durText(t.review)}</div>
+            ${historyLine()}</div>
+          <button class="sm" data-cmd="settle" data-id="${esc(t.id || 'all')}">结算界面 →</button>
+        </div>
         <div style="margin-top:10px">${groups}</div>
+      </div>`;
+  }
+
+  function historyLine() {
+    const h = (S && S.settlements) || {};
+    if (!h.count) return '';
+    return `<div class="muted">历史 ${h.count} 个项目（收口/归档 ${h.closed}）· 累计 ${durText(h.seconds)} · 执行 ${durText(h.executor)} · 审阅 ${durText(h.review)}　<button class="ghost xs" data-cmd="settle" data-id="all">全部项目 ↗</button></div>`;
+  }
+
+  /* ---------- 结算界面：一屏看完一个项目（或全部历史）的账 ---------- */
+  const settleUi = { open: '', detail: {}, loading: '' };
+
+  function openSettle(id) {
+    const key = id || 'all';
+    settleUi.open = key;
+    paintSettle();
+    if (key === 'all' || settleUi.detail[key]) return;
+    settleUi.loading = key;
+    paintSettle();
+    act('settle', { id: key }).then((result) => {
+      const data = result && result.data && result.data.settlement;
+      if (data && data.id) settleUi.detail[data.id] = data;
+      settleUi.loading = '';
+      paintSettle();
+    });
+  }
+
+  function closeSettle() {
+    settleUi.open = '';
+    paintSettle();
+  }
+
+  function donut(executor, review, wait, center, label) {
+    const t = (executor + review + wait) || 1;
+    const a = (executor / t) * 100;
+    const b = a + (review / t) * 100;
+    return `<div class="sdonut" style="background:conic-gradient(#51ad86 0 ${a}%, #da6b7a ${a}% ${b}%, #aab6c8 ${b}% 100%)">
+        <div class="dc"><b>${esc(center)}</b><span>${esc(label)}</span></div></div>`;
+  }
+
+  function legend(executor, review, wait) {
+    return `<div class="slegend">
+      <div class="k"><i class="dot seg-exec"></i>执行 <b>${durText(executor)}</b></div>
+      <div class="k"><i class="dot seg-review"></i>审阅 <b>${durText(review)}</b></div>
+      <div class="k"><i class="dot seg-wait"></i>排队 / 等人 <b>${durText(wait)}</b></div>
+    </div>`;
+  }
+
+  function bar(seconds, executor, review, wait, max) {
+    const m = max || 1;
+    return `<div class="sbar"><i class="seg-exec" style="width:${(executor / m) * 100}%"></i><i class="seg-review" style="width:${(review / m) * 100}%"></i><i class="seg-wait" style="width:${(wait / m) * 100}%"></i></div>`;
+  }
+
+  function whenText(ts) {
+    return ts ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '—';
+  }
+
+  function settleDetailHtml(d) {
+    if (!d) {
+      const loading = settleUi.loading === settleUi.open;
+      return `<div class="spanel"><div class="sloading">${loading ? '正在从库里把这个项目的账翻出来…' : '这个项目还没有可结算的数据。'}</div>
+        <div class="sacts" style="justify-content:center;padding-bottom:20px"><button class="sm" data-cmd="settleclose">关闭</button></div></div>`;
+    }
+    const total = Math.max(1, d.seconds);
+    const max = Math.max(1, ...d.stories.map((s) => s.seconds));
+    const state = d.cancelled ? '<span class="pill warn">已取消</span>'
+      : (d.finished ? (d.slices ? '<span class="pill ok">全部验收</span>' : '<span class="pill ok">已收口</span>')
+        : (d.archived ? '<span class="pill mute">已归档</span>' : '<span class="pill">进行中</span>'));
+    const rows = d.stories.map((s) => `<div class="sline" title="${esc(s.title)}">
+        <div class="n">${esc(s.id)} ${esc(String(s.title || ''))} <em>${s.done}/${s.slices}</em></div>
+        ${bar(s.seconds, s.executor, s.review, s.wait, max)}
+        <div class="v">${durText(s.seconds)}</div>
+      </div>`).join('');
+    const marks = d.marks || {};
+    return `<div class="spanel">
+      <div class="shero">
+        <div class="srow1">
+          <div class="st">${esc(d.name)}</div>${state}
+          <span class="pill mute">${esc(String(d.id).slice(0, 8))}</span>
+          <button class="sm sclose" data-cmd="settle" data-id="all">‹ 全部项目</button>
+          <button class="sm" data-cmd="settleclose">关闭 ✕</button>
+        </div>
+        <div class="sm">起始 ${esc(whenText(d.started))}　收口 ${esc(d.cancelled ? whenText(d.cancelled) : whenText(d.ended))}
+          ${d.cancelled && d.cancel_reason ? '　·　' + esc(d.cancel_reason) : ''}</div>
+        <div class="sgrid">
+          <div class="sbox"><b class="big">${durText(d.seconds)}</b><span>项目累计</span><em>墙钟含等人</em></div>
+          <div class="sbox"><b>${durText(d.executor)}</b><span>执行</span><em>CLI 在跑</em></div>
+          <div class="sbox"><b>${durText(d.review)}</b><span>审阅</span><em>等 ChatGPT 判</em></div>
+          <div class="sbox"><b>${durText(d.wait)}</b><span>排队 / 等人</span><em>其余时间</em></div>
+          <div class="sbox"><b>${d.tasks}</b><span>任务</span><em>${d.rounds} 轮</em></div>
+          <div class="sbox"><b>${d.stories_done}/${d.stories_total}</b><span>故事</span><em>切片 ${d.slices_done}/${d.slices}</em></div>
+        </div>
+      </div>
+      <div class="sbody">
+        <div class="scharts">
+          <div class="scard">
+            <h3>时间都花在哪</h3>
+            <div class="sdonut-wrap">
+              ${donut(d.executor, d.review, d.wait, durText(d.seconds), '累计')}
+              ${legend(d.executor, d.review, d.wait)}
+            </div>
+          </div>
+          <div class="scard">
+            <h3>每个故事花了多久</h3>
+            ${rows || '<div class="muted">这个项目还没有故事。</div>'}
+          </div>
+        </div>
+        <div class="scard">
+          <h3>过程账</h3>
+          <div class="schips">
+            <span class="schip ok">验收 ${d.states.accepted || 0}</span>
+            ${d.states.stopped ? `<span class="schip warn">停止 ${d.states.stopped}</span>` : ''}
+            ${marks.rework ? `<span class="schip warn">返工 ${marks.rework}</span>` : ''}
+            ${marks.paused ? `<span class="schip">暂停 ${marks.paused}</span>` : ''}
+            ${marks.quota_wait ? `<span class="schip danger">额度等待 ${marks.quota_wait}</span>` : ''}
+            ${d.slices_dropped ? `<span class="schip">收起 ${d.slices_dropped} 张切片</span>` : ''}
+            ${d.cancelled ? '<span class="schip danger">已取消</span>' : ''}
+          </div>
+        </div>
+        <div class="scard">
+          <h3>执行端</h3>
+          <div class="schips">
+            <span class="schip ok">${esc((d.executor_info || {}).label || (d.executor_info || {}).kind || '—')}</span>
+            <span class="schip">启动 ${(d.executor_info || {}).runs || 0} 轮</span>
+            ${(d.executor_info || {}).average ? `<span class="schip">平均每轮 ${durText(d.executor_info.average)}</span>` : ''}
+            ${(d.executor_info || {}).last ? `<span class="schip">最近 ${esc(whenText(d.executor_info.last))}</span>` : ''}
+          </div>
+          <div class="smeta2">
+            <span>项目目录</span><b>${esc((d.executor_info || {}).project || '—')}</b>
+            <span>会话</span><b>${esc((d.executor_info || {}).session || '—')}</b>
+            ${(d.executor_info || {}).model ? `<span>模型</span><b>${esc(d.executor_info.model)}</b>` : ''}
+          </div>
+        </div>
+        <div class="sacts">
+          ${d.report && d.report.path ? `<button class="sm primary" data-cmd="report" data-id="${esc(d.id)}" data-payload='{"action":"open"}'>打开结项报告</button>
+          <button class="sm" data-cmd="report" data-id="${esc(d.id)}" data-payload='{"action":"make"}'>重新生成</button>`
+            : `<button class="sm primary" data-cmd="report" data-id="${esc(d.id)}" data-payload='{"action":"make"}'>生成结项报告</button>`}
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function settleAllHtml() {
+    const h = (S && S.settlements) || { projects: [] };
+    const list = h.projects || [];
+    const wait = Math.max(0, (h.seconds || 0) - (h.executor || 0) - (h.review || 0));
+    const max = Math.max(1, ...list.map((p) => p.seconds));
+    const rows = list.map((p) => `<div class="sline link" data-cmd="settle" data-id="${esc(p.id)}" title="打开 ${esc(p.name)} 的结算">
+        <div class="n">${esc(p.name)} <em>${p.tasks} 任务 · ${p.cancelled ? '已取消' : (p.archived ? '已归档' : (p.finished ? '已收口' : '进行中'))} · ${esc(p.executor_label || p.executor_kind || '')}</em></div>
+        ${bar(p.seconds, p.executor, p.review, Math.max(0, p.seconds - p.executor - p.review), max)}
+        <div class="v">${durText(p.seconds)}</div>
+      </div>`).join('');
+    return `<div class="spanel">
+      <div class="shero">
+        <div class="srow1"><div class="st">全部项目 · 历史结算</div><span class="pill mute">${h.count || 0} 个项目</span>
+          <button class="sm sclose" data-cmd="settleclose">关闭 ✕</button></div>
+        <div class="sm">从库里全部事件算出来的，不只看当前这一屏</div>
+        <div class="sgrid">
+          <div class="sbox"><b class="big">${durText(h.seconds)}</b><span>累计任务耗时</span></div>
+          <div class="sbox"><b>${durText(h.executor)}</b><span>执行</span></div>
+          <div class="sbox"><b>${durText(h.review)}</b><span>审阅</span></div>
+          <div class="sbox"><b>${durText(wait)}</b><span>排队 / 等人</span></div>
+          <div class="sbox"><b>${h.tasks || 0}</b><span>任务</span></div>
+          <div class="sbox"><b>${h.closed || 0}</b><span>收口 / 归档</span></div>
+        </div>
+      </div>
+      <div class="sbody">
+        <div class="scharts">
+          <div class="scard">
+            <h3>全部时间构成</h3>
+            <div class="sdonut-wrap">${donut(h.executor || 0, h.review || 0, wait, durText(h.seconds), '累计')}
+              ${legend(h.executor || 0, h.review || 0, wait)}</div>
+          </div>
+          <div class="scard">
+            <h3>各项目耗时（点开看明细）</h3>
+            ${rows || '<div class="muted">还没有项目。</div>'}
+          </div>
+        </div>
+        <div class="scard">
+          <h3>按执行端</h3>
+          <div class="schips">
+            ${(h.executors || []).map((e) => `<span class="schip">${esc(e.label || e.kind)} · ${e.projects} 个项目 · 累计 ${durText(e.seconds)}（执行 ${durText(e.exec_time)}）</span>`).join('') || '<span class="muted">还没有执行记录。</span>'}
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function paintSettle() {
+    const root = document.getElementById('settle');
+    if (!root) return;
+    if (!settleUi.open) { root.hidden = true; root.innerHTML = ''; return; }
+    const panel = root.querySelector('.spanel');
+    const top = panel ? panel.scrollTop : 0;
+    root.hidden = false;
+    root.innerHTML = `<div class="sscrim" data-cmd="settleclose"></div>`
+      + (settleUi.open === 'all' ? settleAllHtml() : settleDetailHtml(settleUi.detail[settleUi.open]));
+    const next = root.querySelector('.spanel');
+    if (next) next.scrollTop = top;
+  }
+
+  /* ---------- 结项报告 ---------- */
+  function reportHtml() {
+    const r = S && S.report;
+    const ready = !!(S && S.report_ready);
+    if (!r && !ready) return '';
+    const when = r && r.at
+      ? new Date(r.at * 1000).toLocaleString('zh-CN', { hour12: false })
+      : '';
+    const body = r
+      ? `<details class="rep" open><summary>${esc(r.name || '结项报告')} · ${esc(when)}</summary>
+           <pre>${esc(r.text || '')}</pre></details>`
+      : '<div class="muted">项目已全部验收，还没有生成结项报告。</div>';
+    return `<div class="card">
+        <div class="row">
+          <div class="grow"><h2 style="margin:0">结项报告</h2>
+            <div class="muted">项目收口后自动生成：范围、交付、过程账、产物位置；只写库里的事实</div></div>
+          <button class="sm ${r ? '' : 'primary'}" data-cmd="report" data-payload='{"action":"make"}'>${r ? '重新生成' : '生成结项报告'}</button>
+          ${r ? '<button class="sm" data-cmd="report" data-payload=\'{"action":"open"}\'>打开文件</button>' : ''}
+        </div>
+        ${body}
       </div>`;
   }
 
@@ -424,9 +651,11 @@
       </div>
       ${closed.length ? `<div class="lclosed">
         <span class="t">收口 ${closed.length} 个项目</span>
-        ${closed.map((l) => `<span class="item">${esc(l.flow.workflow_name)} <em>${l.mine.length ? `${l.done.length}/${l.mine.length} 故事` : '已归档'}</em></span>`).join('')}
+        ${closed.map((l) => `<span class="item link" data-cmd="settle" data-id="${esc(l.flow.workflow)}" title="打开结算界面">${esc(l.flow.workflow_name)} <em>${l.flow.cancelled ? '已取消' : (l.mine.length ? `${l.done.length}/${l.mine.length} 故事` : '已归档')}</em></span>`).join('')}
+        <button class="ghost xs" data-cmd="settle" data-id="all">全部结算 ↗</button>
       </div>` : ''}
-      ${timingHtml()}`;
+      ${timingHtml()}
+      ${reportHtml()}`;
   }
 
   /* ---------- 立项 ---------- */
@@ -439,6 +668,7 @@
         <div class="setup-head">
           <span class="name">${esc(s.name)}</span>
           <span class="pill ${stateClass}">${esc(s.label)}</span>
+          <span class="pill mute">${esc(s.executor_label || '豆包 CLI')}</span>
           ${s.running ? '<span class="pill mute">后台运行中</span>' : ''}
           <div class="grow"></div>
           <button class="sm" data-cmd="setup_continue" data-id="${esc(s.id)}">继续 / 自动推进</button>
@@ -459,6 +689,14 @@
         <div class="q"><label>名称</label><input type="text" id="newName" placeholder="矿区改造"></div>
         <div class="q"><label>项目目录</label><input type="text" id="newProject" placeholder="C:\\workspace\\项目\\project2"></div>
         <div class="q"><label>用户诉求</label><textarea id="newGoal" placeholder="用一两句话写清玩家/用户看到的问题与期望"></textarea></div>
+        <div class="q"><label>执行端</label>
+          <select id="newExecutor">
+            <option value="doubao" selected>豆包 CLI</option>
+            <option value="antigravity">Antigravity CLI</option>
+            <option value="opencode">OpenCode CLI</option>
+          </select>
+          <div class="muted">立项阶段的故事与方案固定走豆包；这里选的是之后跑切片的执行端。</div>
+        </div>
         <button class="primary" data-cmd="setup_new">开始立项（写故事 → 出方案）</button>
       </div>
       <h3 style="margin:16px 0 8px">立项进度</h3>
@@ -566,6 +804,9 @@
         ${S.status ? `<div class="muted" style="margin-top:8px">${esc(S.status)}</div>` : ''}
         ${dl.round_left !== undefined ? `<div class="muted" style="margin-top:6px">本轮还剩 ${dl.round_left} 分钟 · 整件事还剩 ${dl.total_left} 分钟（单轮 ${dl.round_minutes} 分钟，随时可以先加时间）</div>` : ''}
         ${controls}
+        ${task.id ? `<div class="row" style="margin-top:10px">
+          <button class="sm" data-cmd="open_output" data-id="${esc(task.id)}" title="在资源管理器里打开这一轮固定的 output 目录">打开本轮输出目录</button>
+        </div>` : ''}
         ${(S.parallel || []).length ? `<div class="muted" style="margin-top:6px">并行：${S.parallel.map((p) => esc(p.name + ' · ' + p.state_text)).join(' / ')}</div>` : ''}
       </div>
 
@@ -800,7 +1041,7 @@
   }
 
   /* ---------- 渲染 ---------- */
-  const FIELD_KEEP = '#newName,#newProject,#newGoal,#draftText,#incomingText,#supplementText,#boardQ,#fixText,#exProject,#exSession,#exModel';
+  const FIELD_KEEP = '#newName,#newProject,#newGoal,#newExecutor,#draftText,#incomingText,#supplementText,#boardQ,#fixText,#exProject,#exSession,#exModel';
 
   /* 轮询每 3 秒重画一次，会把正在编辑的输入框整棵子树换掉：焦点掉、光标回到开头、
      中文输入法的候选词被打断——表现就是「打不进字」。所以有输入框在编辑时只刷顶部
@@ -810,6 +1051,8 @@
   function typing() {
     const el = document.activeElement;
     if (!el) return false;
+    // 下拉正在展开时重画会把选项收起来、顺手把选择打回默认值，等她选完再画。
+    if (el.tagName === 'SELECT') return true;
     if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
     if (el.tagName === 'INPUT' && ['checkbox', 'radio', 'file', 'button', 'submit'].includes(el.type)) return false;
     return !el.readOnly && !el.disabled;
@@ -857,8 +1100,14 @@
     for (const [key, node] of Object.entries(views)) node.classList.toggle('on', key === tab);
     // 弹窗开着也要跟着数据更新；编辑输入框时上面已经提前 return，不会把字冲掉。
     paintModal();
+    paintSettle();
     document.querySelectorAll(`${FIELD_KEEP},[data-q]`).forEach((el) => {
       const key = el.id || `q:${el.dataset.q}`;
+      if (el.tagName === 'SELECT') {
+        // 下拉永远有值（第一个 option），不能等"空着"才回填，否则每次重画都被打回默认项。
+        if (stash[key] && [...el.options].some((o) => o.value === stash[key])) el.value = stash[key];
+        return;
+      }
       if (!el.value && stash[key]) el.value = stash[key];
     });
     const draftBox = $('#draftText');
@@ -890,6 +1139,8 @@
     if (button.dataset.id) payload.id = button.dataset.id;
 
     if (cmd === 'mclose') { closeModal(); return; }
+    if (cmd === 'settle') { openSettle(button.dataset.id || 'all'); return; }
+    if (cmd === 'settleclose') { closeSettle(); return; }
     if (cmd === 'goboard') { setTab('board'); return; }
     // 老按钮里的 data-tab 还指向 setup/log/more，统一折算成弹窗，免得一个个去改模板。
     if (cmd === 'go') {
@@ -931,6 +1182,12 @@
       paint();
       return;
     }
+    if (cmd === 'cancelwf') {
+      const name = button.closest('.lane')?.querySelector('.lanen')?.textContent || '这个项目';
+      if (!window.confirm(`取消「${name}」？没做完的卡片会全部收起，这个项目不再排队。`)) return;
+      await act('cancel', { id: button.dataset.id }, '项目已取消');
+      return;
+    }
     if (cmd === 'foldlane') {
       const id = button.dataset.id;
       if (folded().has(id)) ui.folded.delete(id); else ui.folded.add(id);
@@ -955,7 +1212,8 @@
       const project = ($('#newProject')?.value || '').trim();
       const goal = ($('#newGoal')?.value || '').trim();
       if (!name || !project || !goal) { toast('名称、项目目录、诉求都要填'); return; }
-      await act('setup_new', { name, project, goal }, '立项已启动');
+      const executor_type = $('#newExecutor')?.value || 'doubao';
+      await act('setup_new', { name, project, goal, executor_type }, '立项已启动');
       return;
     }
     if (cmd === 'workflow_bind') {
@@ -1059,6 +1317,7 @@
   // Esc：先关弹窗；没弹窗时从任务页退回看板。一路都有回头路。
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
+    if (settleUi.open) { closeSettle(); return; }
     if (modal) { closeModal(); return; }
     if (tab === 'task') setTab('board');
   });
