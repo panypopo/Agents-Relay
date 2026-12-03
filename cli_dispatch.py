@@ -10,7 +10,32 @@ import opencode_cli
 from adapters import ExecutorAdapter
 
 
-HUNG = 900
+STILL_ACTIVE = 259
+
+
+def pid_alive(pid):
+    """落盘 pid 还活着吗。Windows 上 os.kill(pid, 0) 对活进程会抛 WinError 87，只能走 kernel32。"""
+    if not pid:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return False
 
 
 def cpu_seconds(pid):
@@ -96,7 +121,9 @@ class LocalCliDispatch(ExecutorAdapter):
                 pass
             project, _, payload = self.driver.stage(binding["project"], draft["id"], draft["files"],
                                                    self.relay.file_path, draft["text"])
+            started = time.time()
             process = self.remember(self.launch(argv, project, binding, payload, logs), logs)
+            queued = self.bind_started(queued, started, logs)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             if claim is not None:
                 claim.close()
@@ -104,6 +131,26 @@ class LocalCliDispatch(ExecutorAdapter):
         self.processes[queued["id"]] = process
         self.claims[queued["id"]] = claim
         return queued
+
+    def bind_started(self, task, started, logs, timeout=2.5):
+        """启动那一秒就把会话认下来：回执会丢，会话 ID 不能丢。"""
+        if (task["config"]["cli"].get("session") or ""):
+            return task
+        detect = getattr(self.driver, "started_session", None)
+        if detect is None:
+            return task
+        log = logs / self.log_name if getattr(self, "log_name", "") else None
+        try:
+            session = detect(started, log, timeout)
+        except (OSError, ValueError):
+            return task
+        if not session:
+            return task
+        try:
+            return self.relay.cli_bind(task, session)
+        except ValueError:
+            # 认到了但库里刚被别处改过：这一轮照跑，补收时还能从回执补绑。
+            return task
 
     def cancel(self, task, reason):
         process = self.processes.get(task["id"])
@@ -156,7 +203,7 @@ class LocalCliDispatch(ExecutorAdapter):
 
     def rotate_logs(self, logs, stamp, tries=12):
         """把上一轮的日志挪走。残留进程可能还占着句柄，所以要重试几次再认输。"""
-        for name in ("stdout.jsonl", "stderr.log", "exit.json"):
+        for name in ("stdout.jsonl", "stderr.log", "exit.json", "agy.log"):
             old = logs / name
             if not old.exists():
                 continue
@@ -260,6 +307,9 @@ class LocalCliDispatch(ExecutorAdapter):
         if task["state"] not in {"cli_running", "cli_unknown"}:
             return task
         log_dir = self.relay.cli_logs(task)
+        if not task["config"]["cli"].get("session"):
+            # 启动那一秒没认出来（机器慢、会话建得晚）就每个 tick 再试一次，只读文件，不等。
+            task = self.bind_started(task, task.get("started") or 0, log_dir, timeout=0)
         receipt = log_dir / "exit.json"
         if task["state"] == "cli_unknown":
             # 已经判过“待核对”的任务，只要日志里后来冒出了合格结果，就自动补收，不再等人。
@@ -270,14 +320,22 @@ class LocalCliDispatch(ExecutorAdapter):
             if code is None:
                 reason = self.relay.timeout(task)
                 moving = self.alive(task, process, log_dir)
-                if not reason and not moving and self.stalled(task, log_dir):
-                    # 进程还活着但既不写日志也不吃 CPU：多半卡在它自己起的子进程上（跑了个死循环测试脚本）。
-                    # 别等人来点，收掉它再从会话里把最后答复补回来。
-                    return self.abandon(task, log_dir, process)
+                # 进程还活着就不按“多久没吭声”判死：豆包一轮最长能跑两小时，中间可以长时间零输出。
+                # 唯一的时间闸是用户自己定的单轮/总时限，而且只要它还在吃 CPU 或还在落文件就续命。
                 if not reason:
                     return task
                 if moving:
                     return self.relay.renew(task, 30)
+                # 时限到了但进程还活着：正在干活的东西不能一刀切掉（豆包一轮两小时是常态）。
+                # 先自动加 30 分钟并把选择权交回人，最多给一小时的宽限，再超就停。
+                base = (task.get("round_at") or task.get("started") or time.time()) \
+                    + 60 * (task["config"].get("round_minutes") or 120)
+                extended = max(base, task.get("round_extension") or 0)
+                if extended < base + 3600:
+                    renewed = self.relay.renew(task, 30)
+                    return self.relay.attention(
+                        renewed, f"{self.label} 还在跑，但已到这一轮的时间上限，先自动加了 30 分钟；"
+                                 f"再跑不完就点「停止本地任务」")
                 return self.cancel(task, reason)
             temporary = receipt.with_suffix(".tmp")
             temporary.write_text(json.dumps({"exit_code": code}), encoding="utf-8")
@@ -339,35 +397,8 @@ class LocalCliDispatch(ExecutorAdapter):
         self.cpu_seen[task["id"]] = spent
         return before is not None and spent > before + 0.2
 
-    def stalled(self, task, log_dir):
-        """既没有输出、也没有交付、CPU 还不涨＝挂死。和“在干活”不是一回事，不能一直当作还在跑。"""
-        marks = [log_dir / "stdout.jsonl", self.output_dir(task, log_dir)]
-        seen = now = time.time()
-        for mark in marks:
-            if mark is None:
-                continue
-            try:
-                seen = min(seen, mark.stat().st_mtime)
-            except OSError:
-                continue
-        return now - seen > HUNG
-
-    def abandon(self, task, log_dir, process):
-        """收掉挂死的 CLI，把这一轮按“被打断”处理：有产物就转审阅，没产物就放回工单等人重发。"""
-        try:
-            self.driver.stop(process)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-        self.processes.pop(task["id"], None)
-        claim = self.claims.pop(task["id"], None)
-        if claim is not None:
-            claim.close()
-        return self.relay.executor_aborted(
-            self.relay.get_task(task["id"]),
-            f"{self.label} CLI 超过 {HUNG // 60} 分钟没有任何输出，判为卡死")
-
     def reconcile(self, task, log_dir, receipt):
-        """进程句柄丢了、回执也没写：按日志判断是已完成、还在跑，还是彻底脱手。"""
+        """进程句柄丢了、回执也没写：只按“进程还在不在”判，绝不按安静了多久判。"""
         log = log_dir / "stdout.jsonl"
         if not log.is_file():
             return task
@@ -377,20 +408,19 @@ class LocalCliDispatch(ExecutorAdapter):
             return task
         if idle < 180:
             return task
+        alive = pid_alive(self.orphan_pid(log_dir))
         try:
             claim = self.driver.claim(log_dir)
         except OSError:
-            # 锁还被别的进程占着。日志早就不动了，说明那不是“正在干活”，是 CLI 挂死了：
-            # 这种静默卡死以前只能靠人去后台收，现在自己收掉再补收。
-            if idle > HUNG and not self.owns(task):
+            # 锁还被占着。豆包一轮能跑两小时，锁在手上就是还在跑，哪怕一个字都没吐；
+            # 只有落盘 pid 已经死了，才说明这是残留进程攥着锁。
+            if not alive:
                 self.kill_orphan(log_dir)
                 try:
                     claim = self.driver.claim(log_dir)
                 except OSError:
-                    # 旧轮次没落 pid、锁还被死进程攥着：也别让整条链停在这，
-                    # 直接按“被打断”处理（有产物转审阅），残留锁留给人工清理。
                     return self.relay.executor_aborted(
-                        task, f"{self.label} CLI 早就没有输出，日志锁还被残留进程占着")
+                        task, f"{self.label} CLI 进程已结束，本轮日志锁仍被残留占用")
             else:
                 return task
         with claim:
@@ -399,11 +429,9 @@ class LocalCliDispatch(ExecutorAdapter):
                 temporary.write_text(json.dumps({"exit_code": 0, "recovered": True}), encoding="utf-8")
                 temporary.replace(receipt)
                 return self.complete(task, log_dir, receipt, 0)
-        if idle > HUNG:
-            # 静默卡死：先按本轮产物结账（有产物就是交付，没产物就把工单放回草稿），
-            # 别拿会话里一句半截的进度话当交付送去验收。
-            return self.relay.executor_aborted(
-                task, f"{self.label} CLI 超过 {HUNG // 60} 分钟没有任何输出，判为卡死")
+        if alive:
+            # 程序重启过、锁松了，但进程还在跑：这一轮没结束，继续等。
+            return task
         if task["state"] == "cli_unknown":
             # 已经判过“待核对”的任务，先自己救一次：会话里有没有本轮答复？
             # 取回来就直接进审阅；连着两次都取不到才交给人。
@@ -507,6 +535,7 @@ class AntigravityDispatch(LocalCliDispatch):
     kind = "antigravity"
     label = "Antigravity"
     driver = antigravity_cli
+    log_name = "agy.log"
 
     def launch(self, argv, project, binding, payload, logs):
         return antigravity_cli.start(argv, project, binding, payload, logs)

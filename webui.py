@@ -192,5 +192,6 @@ def mime(name):
         ".gif": "image/gif", ".bmp": "image/bmp", ".svg": "image/svg+xml",
         ".txt": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8",
         ".json": "application/json; charset=utf-8", ".pdf": "application/pdf",
+        ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
         ".zip": "application/zip",
     }.get(suffix, "application/octet-stream")

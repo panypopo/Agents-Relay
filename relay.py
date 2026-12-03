@@ -145,11 +145,14 @@ def needs_human(task):
                 or task.get("state") in {"paused", "cli_unknown", "failed"})
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"}
+# 规划端能直接吃短视频，但太大就传不上去；超过这个体积先退回让执行端压。
+VIDEO_MAX = 20 * 1024 * 1024
 MAX_TEXT = 1_000_000
 FILE_TYPES = set((
     ".png .jpg .jpeg .webp .gif .bmp .tif .tiff .pdf .txt .log .md .csv .tsv .json "
     ".yaml .yml .xml .html .css .js .jsx .ts .tsx .py .cs .cpp .h .c .java .rs .go "
-    ".swift .kt .lua .sql .ps1 .sh .toml .ini .diff .patch .docx .xlsx .pptx"
+    ".swift .kt .lua .sql .ps1 .sh .toml .ini .diff .patch .docx .xlsx .pptx "
+    ".mp4 .webm .mov"
 ).split())
 
 
@@ -187,6 +190,12 @@ def draft(target, kind, text, approval=False):
         "id": uid(), "target": target, "kind": kind, "text": text, "files": [],
         "approval": approval,
     }
+
+
+def send_fingerprint(save):
+    """一条消息的唯一身份：发去哪、正文、附件内容。正文一字不差、附件哈希全同，就是同一条。"""
+    return digest(encode([save.get("target"), normalize_newlines(save.get("text") or ""),
+                          sorted(item["sha256"] for item in (save.get("files") or []))]))
 
 
 class AttachmentOutsideRoots(ValueError):
@@ -547,6 +556,8 @@ class Relay:
                 "state": (task or {}).get("state"),
                 "round": (task or {}).get("round"),
                 "task_id": (task or {}).get("id"),
+                # 泳道「等了多久」要有个真时间戳：停下来的项目靠它排在待办最前面。
+                "since": (task or {}).get("round_at") or (task or {}).get("started") or 0,
                 "attention": bool(needs_human(task)) if task else False,
                 "blocked": bool(task and (task.get("manual_attention") or
                                           task.get("state") in {"paused", "cli_unknown"})),
@@ -983,6 +994,116 @@ class Relay:
             raise ValueError("没有这个任务")
         return dict(json.loads(row["data"]), revision=row["revision"])
 
+    def timings(self, workflow, now=None):
+        """按任务/故事/项目三个粒度算耗时，全从事件时间轴推，不另存计时器。
+
+        任务耗时 = 首个事件到终态事件（未结束算到此刻）；
+        执行耗时 = 各轮 cli_started → 收到结果；审阅耗时 = 各轮送审 → 收到审阅回复。
+        三个数都是墙钟时间，含排队和等人。
+        """
+        now = time.time() if now is None else now
+        items = {}
+        for row in self.db.execute("SELECT id, data FROM items WHERE workflow=?", (workflow,)):
+            data = json.loads(row["data"])
+            items[row["id"]] = data
+
+        def story_of(item_id):
+            """切片挂故事：耗时先按任务算，再滚到切片所在的 US，最后滚项目。"""
+            item = items.get(item_id) or {}
+            parent = item.get("parent")
+            if item.get("type") == "slice" and parent:
+                if parent in items:
+                    return parent
+                # 卡片上的 parent 只写短号（US-01），真实 id 是 <工作流>-US-01。
+                for key in items:
+                    if key == parent or key.endswith("-" + parent):
+                        return key
+            return item_id
+
+        def title_of(item_id):
+            return (items.get(item_id) or {}).get("title") or (items.get(item_id) or {}).get("name") or ""
+        rows = self.db.execute(
+            "SELECT t.id, t.data, e.at, e.kind, e.data AS edata FROM tasks t LEFT JOIN events e ON e.task = t.id "
+            "WHERE t.workflow=? ORDER BY t.seq DESC, e.seq", (workflow,)).fetchall()
+        tasks, order = {}, []
+        for row in rows:
+            task_id = row["id"]
+            if task_id not in tasks:
+                tasks[task_id] = dict(json.loads(row["data"]), events=[])
+                order.append(task_id)
+            if row["at"] is not None:
+                tasks[task_id]["events"].append((row["at"], row["kind"], row["edata"]))
+        report = []
+        for task_id in order:
+            task = tasks[task_id]
+            events = task["events"]
+            times = [item[0] for item in events]
+            start = min(times) if times else (task.get("started") or now)
+            ended = task["state"] in TERMINAL
+            finish = (max(times) if times else start) if ended else max(max(times) if times else start, now)
+            executor = review = 0.0
+            cli_open = web_open = None
+            for at, kind, data in events:
+                if kind == "cli_started":
+                    cli_open = at
+                elif kind in {"captured", "cli_problem", "cli_takeover"} and cli_open is not None:
+                    executor += max(0.0, at - cli_open)
+                    cli_open = None
+                if kind == "web_started":
+                    try:
+                        target = json.loads(data or "{}").get("target")
+                    except ValueError:
+                        target = ""
+                    web_open = at if target == "planner" else None
+                elif kind in {"captured", "web_problem"} and web_open is not None:
+                    review += max(0.0, at - web_open)
+                    web_open = None
+            if cli_open is not None and not ended:
+                executor += max(0.0, finish - cli_open)
+            if web_open is not None and not ended:
+                review += max(0.0, finish - web_open)
+            item = task.get("item_id") or ""
+            story = story_of(item) if item else ""
+            report.append({
+                "id": task_id,
+                "item": story,
+                "slice": item,
+                "title": title_of(item) or (task.get("goal") or "")[:60],
+                "state": task["state"],
+                "round": task.get("round"),
+                "started": start,
+                "seconds": max(0.0, finish - start),
+                "executor": executor,
+                "review": review,
+                "running": task["state"] not in TERMINAL,
+            })
+        grouped = {}
+        for row in report:
+            key = row["item"] or "未挂故事"
+            slot = grouped.setdefault(key, {"id": key, "title": title_of(row["item"]) or "未挂故事",
+                                            "seconds": 0.0, "executor": 0.0, "review": 0.0,
+                                            "tasks": 0, "done": 0})
+            slot["seconds"] += row["seconds"]
+            slot["executor"] += row["executor"]
+            slot["review"] += row["review"]
+            slot["tasks"] += 1
+            slot["done"] += 0 if row["running"] else 1
+        total = sum(row["seconds"] for row in report)
+        span = 0.0
+        if report:
+            span = max(row["started"] + row["seconds"] for row in report) - min(row["started"] for row in report)
+        return {
+            "id": workflow,
+            "seconds": total,
+            "span": max(0.0, span),
+            "tasks": len(report),
+            "running": sum(1 for row in report if row["running"]),
+            "executor": sum(row["executor"] for row in report),
+            "review": sum(row["review"] for row in report),
+            "items": sorted(grouped.values(), key=lambda slot: slot["seconds"], reverse=True),
+            "rows": report,
+        }
+
     def active_tasks(self):
         rows = self.db.execute("SELECT data, revision FROM tasks WHERE active=1")
         return [dict(json.loads(row["data"]), revision=row["revision"]) for row in rows]
@@ -1247,10 +1368,15 @@ class Relay:
         raise ValueError(f"没有这个兜底操作：{key}")
 
     def last_work(self, task):
-        """本轮发给执行端的那份工单原文：重发要靠它，别再让模型重写一遍。"""
+        """本轮发给执行端的那份工单原文：重发要靠它，别再让模型重写一遍。
+
+        执行端被半路掐掉时，工单只有 cli_started（永远走不到 sent），
+        只认 sent 会让“重跑本轮”在最需要它的场景里变成空按钮。
+        """
         for event in reversed(self.events(task["id"])):
             data = event.get("data") or {}
-            if event.get("kind") == "sent" and data.get("target") == "executor" and (data.get("text") or "").strip():
+            if (event.get("kind") in {"sent", "cli_started", "handoff"}
+                    and data.get("target") == "executor" and (data.get("text") or "").strip()):
                 return data
         return None
 
@@ -1293,6 +1419,7 @@ class Relay:
         """
         work = self.last_work(task)
         files, warnings, body = self.round_delivery(task, (work or {}).get("id"))
+        stale = ""
         if files:
             # 活儿其实干完了，只是最后那句话被额度提示顶掉：别让人重跑一遍，
             # 把本轮产物直接转成审阅——报告正文当正文，产物当附件。
@@ -1302,14 +1429,50 @@ class Relay:
             review["files"] = files
             if warnings:
                 review["warnings"] = warnings
-            return self._change(task, "executor_delivery", dict(meta or {}, reason=reason, report=report),
-                                state="draft", draft=review,
-                                reason=f"执行端最后一句是中断提示（{reason}），但本轮已产出 {len(files)} 个交付件，按交付转审阅")
+            # 交付目录里的东西可能是上一轮留下的：报告一字不差、附件哈希全同，
+            # 那就是“这轮什么都没产出”。当成新交付发出去只会撞重复守卫，把整条链停死。
+            fingerprint = send_fingerprint(review)
+            if not self.sent_before(task, fingerprint):
+                return self._change(task, "executor_delivery", dict(meta or {}, reason=reason, report=report),
+                                    state="draft", draft=review,
+                                    reason=f"执行端最后一句是中断提示（{reason}），但本轮已产出 {len(files)} 个交付件，按交付转审阅")
+            stale = (f"这一轮的交付件与上一轮完全相同（同一份报告、同一批附件），"
+                     f"共 {len(files)} 件，不算新产出。")
         previous = self.last_work(task)
-        changes = {"reason": f"{reason}。本轮不算完成，也没有发给 {planner_name(task.get('config'))} 验收", "resume": "draft"}
+        note = f"{reason}。{stale}本轮不算完成，也没有发给 {planner_name(task.get('config'))} 验收" \
+            if stale else f"{reason}。本轮不算完成，也没有发给 {planner_name(task.get('config'))} 验收"
+        changes = {"reason": note, "resume": "draft"}
         if previous:
             changes["draft"] = draft("executor", "work", previous["text"], bool(previous.get("approval")))
+            changes["draft"]["files"] = list(previous.get("files") or [])
         return self._change(task, "executor_aborted", dict(meta or {}, reason=reason), state="paused", **changes)
+
+    def sent_before(self, task, fingerprint):
+        """这条内容之前是不是已经确认发出去过。"""
+        return any(event["data"].get("fingerprint") == fingerprint
+                   for event in self.events(task["id"]) if event["kind"] == "sent")
+
+    def rerun_round(self, task):
+        """把本轮工单原样再发给执行端。
+
+        执行端空转、被杀、或交回的产物跟上一轮一模一样时，唯一能往前走的动作就是重跑：
+        换一个新草稿 id，交付目录跟着换新，上一轮留下的旧文件不会再被当成本轮产物。
+        """
+        if task["state"] in TERMINAL:
+            raise ValueError("任务已经结束，要改就重新开始一个任务")
+        if task["state"] in {"cli_running", "web_running", "pending", "cli_unknown"}:
+            raise ValueError("这一步正在跑，先停下再重跑")
+        if not task["config"].get("cli"):
+            raise ValueError(f"此工作流没有配置{executor_name(task.get('config'))}")
+        work = self.last_work(task)
+        if not work:
+            raise ValueError("找不到这一轮发给执行端的工单，无法重跑")
+        fresh = draft("executor", "work", work["text"], bool(work.get("approval")))
+        fresh["files"] = list(work.get("files") or [])
+        return self._change(task, "rerun", {"message_id": work.get("id")}, state="draft",
+                            draft=fresh, reason="", resume="", manual_attention=False,
+                            auto_resume=0, step_manual=False, cli_disabled=False,
+                            round_at=time.time(), round_extension=0)
 
     def capture(self, task, raw, source, *, history=None):
         if task["state"] not in WAITING or source != WAITING[task["state"]] or not raw.strip():
@@ -1442,10 +1605,15 @@ class Relay:
             raise ValueError(f"此草稿无法交给 {planner_name(task.get('config'))} 自动发送")
         for item in save["files"]:
             self.check_file(item)
-        fingerprint = digest(encode([save["target"], normalize_newlines(save["text"]),
-                                     sorted(item["sha256"] for item in save["files"])]))
-        if any(event["data"].get("fingerprint") == fingerprint for event in self.events(task["id"]) if event["kind"] == "sent"):
-            return self._hold(task, "相同内容与附件已经确认发送")
+        fingerprint = send_fingerprint(save)
+        # 只有发到会话里的消息才需要防重（同一份报告刷两条）。给执行端重发同一张工单是正常重跑，
+        # 拦住它等于把“重跑本轮”这条路堵死。
+        if not force and save.get("target") == "planner" and self.sent_before(task, fingerprint):
+            return self._hold(
+                task,
+                "这条内容和附件之前已经发过，不会再发第二遍（否则会话里就是两条一模一样的消息）。"
+                "如果这一轮执行端没有产出新东西，点「重跑本轮」让它重做一遍",
+                duplicate=True)
         prepared = dict(save, fingerprint=fingerprint)
         prepared.pop("web_mode", None)
         prepared.pop("web_from", None)
@@ -1566,6 +1734,22 @@ class Relay:
     def planner_history_problem(self, task, reason):
         return self._change(task, "planner_history_problem", {"reason": reason},
                             reason=f"读取 {planner_name(task.get('config'))} 最新回复失败：{reason}")
+
+    def cli_bind(self, task, session):
+        """启动即绑定：进程一起来就记下本轮会话 ID，别等结尾回执。
+
+        回执是可以丢的（JSON 模式整轮不吐字，进程崩了就没），会话 ID 不绑，
+        这个任务就永远补收不了，只会被人再点一次、再开一个新会话。
+        """
+        if not valid_session(session):
+            raise ValueError("会话 ID 无效")
+        binding = task["config"]["cli"]
+        if binding.get("session"):
+            if binding["session"] == session:
+                return task
+            raise ValueError("任务里已经绑了另一个会话，请先核对")
+        config = dict(task["config"], cli=dict(binding, session=session))
+        return self._change(task, "cli_bound", {"session": session}, bind_session=True, config=config)
 
     def cli_result(self, task, session, raw, files, warnings):
         if task["state"] not in {"cli_running", "cli_unknown"}:
@@ -1711,7 +1895,15 @@ class Relay:
                 break
             try:
                 if path.suffix.lower() in VIDEO_SUFFIXES:
-                    warnings.append(f"{path.name} · 不接收视频，请让执行端转成 GIF 或拼接关键帧")
+                    # 规划端读不了 GIF（只出一帧），但短视频能直接播；只按体积设闸。
+                    if path.stat().st_size > VIDEO_MAX:
+                        warnings.append(f"{path.name} · 视频超过 20 MB，规划端传不上去；请压到 10 MB 以内或改交关键帧拼图")
+                        continue
+                    item = self.cache_file(path, [root])
+                    if item["sha256"] not in known:
+                        known.add(item["sha256"])
+                        files.append(item)
+                    warnings.append(f"{path.name} · 短视频随附件一起发；超过 10 MB 容易传失败")
                     continue
                 item = self.cache_file(path, [root])
                 if item["sha256"] not in known:
@@ -1875,6 +2067,8 @@ class Relay:
             return result
         if action == "pause" and state != "paused":
             return self._hold(task, "用户已暂停")
+        if action == "rerun":
+            return self.rerun_round(task)
         if action in {"resume", "manual"} and state == "paused":
             if self.timeout(task, include_paused=True):
                 # “继续”不该被一句“请先延长时限”挡在门外：这一轮没跑完不是失败，

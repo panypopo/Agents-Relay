@@ -2,12 +2,12 @@
 (() => {
   const KEY = new URLSearchParams(location.search).get('k') || '';
   const $ = (sel) => document.querySelector(sel);
+  // 页面上只剩两个视图：看板是主界面，任务页从卡片进去、再退回来。
   const views = {
-    board: $('#view-board'), setup: $('#view-setup'),
-    task: $('#view-task'), log: $('#view-log'), more: $('#view-more'),
+    board: $('#view-board'), task: $('#view-task'),
   };
   let S = null;
-  let tab = location.hash.replace('#', '') || 'board';
+  let tab = 'board';
   let busy = false;
 
   const esc = (text) => String(text ?? '').replace(/[&<>"']/g, (c) =>
@@ -15,6 +15,35 @@
   const url = (path) => (KEY ? `${path}${path.includes('?') ? '&' : '?'}k=${encodeURIComponent(KEY)}` : path);
 
   let toastTimer = 0;
+
+  /* ---------- 深浅色：跟着系统默认，手动切过就记住 ---------- */
+  const THEME_KEY = 'relay-theme';
+  function applyTheme(name) {
+    const dark = name === 'dark';
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    const button = $('#theme');
+    if (button) {
+      button.textContent = dark ? '☀️' : '🌙';
+      button.title = dark ? '切到浅色' : '切到深色';
+    }
+  }
+
+  function initialTheme() {
+    let saved = '';
+    try { saved = localStorage.getItem(THEME_KEY) || ''; } catch (e) { saved = ''; }
+    if (saved === 'dark' || saved === 'light') return saved;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+
+  function toggleTheme() {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* 隐私模式写不了就算了 */ }
+    applyTheme(next);
+    return next;
+  }
+
+  applyTheme(initialTheme());
+
   function toast(text) {
     const el = $('#toast');
     el.textContent = text;
@@ -100,7 +129,7 @@
     } else if (s.status === 'done') {
       acts.push(`<button class="ghost xs" ${payload({ status: 'review' })}>重开</button>`);
     }
-    return `<div class="sub${s.blocked ? ' blocked' : ''}">
+    return `<div class="sub${s.blocked ? ' blocked' : ''}" data-cmd="taskof" data-wf="${esc(workflow)}" title="点开这条任务详情">
       <span class="sid">${id}</span>
       <span class="st" title="${esc(s.title)}">${esc(s.title)}</span>
       ${s.executor_label ? `<span class="ex" title="执行端">${esc(s.executor_label)}</span>` : ''}
@@ -131,6 +160,222 @@
     </div>`;
   }
 
+  /* ---------- 看板：一个项目一条泳道，三段全泳道对齐 ----------
+     故事在泳道里右移；切片只在卡里展开。项目只换灯、不换位置，
+     所以一次任务抖动不会再让三层卡片一起横跳。 */
+  const FOLD_KEY = 'relay-folded-lanes';
+  const STAGE = { you: '等你', run: '在跑', queue: '排产', plan: '立项', done: '收口' };
+  const STAGE_RANK = { you: 0, run: 1, queue: 2, plan: 3, done: 4 };
+  const STAGE_DOT = { you: 'var(--review)', run: 'var(--running)', queue: 'var(--ready)', plan: 'var(--backlog)', done: 'var(--done)' };
+
+  function folded() {
+    if (ui.folded) return ui.folded;
+    let saved = [];
+    try { saved = JSON.parse(localStorage.getItem(FOLD_KEY) || '[]'); } catch (e) { saved = []; }
+    ui.folded = new Set(Array.isArray(saved) ? saved : []);
+    return ui.folded;
+  }
+
+  function saveFolded() {
+    try { localStorage.setItem(FOLD_KEY, JSON.stringify([...folded()])); } catch (e) { /* 隐私模式写不了就算了 */ }
+  }
+
+  function ageText(seconds) {
+    const s = Math.max(0, Math.round(seconds || 0));
+    if (s >= 86400) return `${Math.floor(s / 86400)} 天`;
+    if (s >= 3600) return `${Math.floor(s / 3600)} 小时`;
+    if (s >= 60) return `${Math.floor(s / 60)} 分`;
+    return '刚刚';
+  }
+
+  /* 项目状态由它自己的故事汇总：没人要你出手、也没在跑，就是排产；故事全完就是收口。 */
+  function laneModel(cards, flows) {
+    return flows.map((f) => {
+      const mine = cards.filter((c) => c.workflow === f.workflow);
+      const done = mine.filter((c) => c.status === 'done');
+      const design = mine.filter((c) => c.status === 'design');
+      const running = mine.filter((c) => c.status === 'running');
+      const review = mine.filter((c) => c.status === 'review');
+      const todo = mine.filter((c) => c.status === 'backlog' || c.status === 'design' || c.status === 'ready');
+      const stuck = mine.filter((c) => c.blocked || c.task_paused);
+      const busy = /^(web_running|cli_running|executing|planning|reviewing|pending)$/.test(String(f.state || ''));
+      let stage = 'queue';
+      // 故事都归档了也算收口；跑过但没故事、停下来的，是等你定返工还是收口，不是“立项”。
+      if (!mine.length) {
+        if (f.state === 'accepted') stage = 'done';
+        else if (f.state === 'stopped' || f.state === 'paused' || f.state === 'failed' || f.attention) stage = 'you';
+        else stage = 'plan';
+      }
+      else if (done.length === mine.length) stage = 'done';
+      else if (f.attention || f.blocked || stuck.length || design.length) stage = 'you';
+      else if (running.length || busy) stage = 'run';
+      const marks = (stuck.length ? stuck : design).map((c) => Number(c.updated || c.created || 0)).filter(Boolean);
+      return { flow: f, mine, done, design, running, review, todo, stuck, stage,
+        since: marks.length ? Math.min(...marks) : Number(f.since || 0) };
+    });
+  }
+
+  /* 卡上这句要跟切片对得上：故事自己那个 status 是汇总值，写死“在进行”会跟列的语义打架。 */
+  function slicePhase(c) {
+    const kids = (c.slices || []).map((s) => s.status);
+    if (kids.includes('review')) return '待验收';
+    if (kids.includes('running')) return '执行中';
+    if (kids.includes('ready')) return '待执行';
+    if (kids.includes('design')) return '待批准设计';
+    return '待拆';
+  }
+
+  function laneCard(c) {
+    const total = c.children || 0;
+    const done = c.children_done || 0;
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    const open = ui.open.has(String(c.id));
+    const need = c.blocked || c.task_paused;
+    const acts = [];
+    if (total) acts.push(`<button class="ghost xs" data-cmd="fold" data-id="${esc(c.id)}">${open ? '收起切片' : '展开切片'}</button>`);
+    if (c.archivable) acts.push(`<button class="ghost xs" data-cmd="item" data-id="${esc(c.id)}" data-payload='{"archive":true}'>归档</button>`);
+    return `<div class="lcard${need ? ' need' : ''}${open ? ' open' : ''}" data-cmd="taskof" data-wf="${esc(c.workflow)}" title="点开这条任务详情">
+      <div class="lc-top">
+        <span class="tag ${String(c.priority || 'p1').toLowerCase()}">${esc(c.priority || '')}</span>
+        <span class="lc-t" title="${esc(c.title || '')}">${esc(c.title || '未命名卡片')}</span>
+        ${need ? '<span class="needflag">需你</span>' : ''}
+        <span class="lc-go">详情 ›</span>
+      </div>
+      <div class="lc-meta">
+        <span>${total ? `SL ${done}/${total}` : '未拆'}</span>
+        <span class="lc-bar"><i style="width:${pct}%"></i></span>
+        <span>${!total ? '待拆成切片' : done === total ? '全过' : slicePhase(c)}</span>
+      </div>
+      ${c.blocked ? `<div class="lc-why">阻塞：${esc(c.blocked_reason || '需要人工')}</div>` : ''}
+      ${acts.length ? `<div class="lc-acts">${acts.join('')}</div>` : ''}
+      ${open && total ? `<div class="lc-subs">${(c.slices || []).map((s) => sliceRow(s, c.workflow)).join('')}</div>` : ''}
+    </div>`;
+  }
+
+  function laneCells(lane) {
+    const cell = (list) => (list.length
+      ? `<div class="lcards">${list.map(laneCard).join('')}</div>`
+      : '<div class="lempty">—</div>');
+    return `<div class="lbody">
+      <div class="lcell">${cell(lane.todo)}</div>
+      <div class="lcell">${cell(lane.running)}</div>
+      <div class="lcell">${cell(lane.review)}</div>
+    </div>`;
+  }
+
+  function designIds(lane) {
+    const ids = [];
+    lane.design.forEach((c) => {
+      const kids = (c.slices || []).filter((s) => s.status === 'design').map((s) => s.id);
+      if (kids.length) ids.push(...kids); else ids.push(c.id);
+    });
+    return ids;
+  }
+
+  function laneAction(lane, small) {
+    const cls = small ? 'sm' : 'sm primary';
+    if (lane.stage === 'you' && lane.design.length) {
+      return `<button class="${cls}" data-cmd="approveall" data-ids='${JSON.stringify(designIds(lane))}'>批准 ${lane.design.length} 份设计</button>`;
+    }
+    if (lane.stage === 'you') {
+      return `<button class="sm" data-cmd="taskof" data-wf="${esc(lane.flow.workflow)}">去处理</button>`;
+    }
+    if (lane.stage === 'run' || lane.stage === 'queue') {
+      return `<button class="sm" data-cmd="taskof" data-wf="${esc(lane.flow.workflow)}">看任务</button>`;
+    }
+    if (lane.stage === 'plan') {
+      return `<button class="sm" data-cmd="go" data-tab="setup">继续立项</button>`;
+    }
+    return '';
+  }
+
+  function laneHtml(lane) {
+    const f = lane.flow;
+    // 一条故事都没有的泳道（全归档了）没必要展开三段空格子，行头说清就够。
+    const shut = folded().has(f.workflow) || !lane.mine.length;
+    const total = lane.mine.length;
+    const dots = lane.mine.slice(0, 12).map((c) => `<i class="${c.status === 'done' ? 'on' : ''}"></i>`).join('');
+    const execs = (S.executors || []).map((e) => `<option value="${esc(e.kind)}"${e.kind === f.executor ? ' selected' : ''}>${esc(e.label)}</option>`).join('');
+    const meta = `${stateText(f.state)}${f.round ? ` · 第 ${f.round} 轮` : ''}`;
+    return `<section class="lane s-${lane.stage}">
+      <header class="laneh">
+        <span class="dot" style="background:${STAGE_DOT[lane.stage]}"></span>
+        <b class="lanen">${esc(f.workflow_name || f.title || '')}</b>
+        <span class="pill ${lane.stage === 'you' ? 'warn' : 'mute'}">${STAGE[lane.stage]}</span>
+        ${execs ? `<select class="laneex" data-wfexec="${esc(f.workflow)}" title="换这个项目的执行端">${execs}</select>` : `<span class="pill mute">${esc(f.executor_label || '')}</span>`}
+        <span class="laneprog" title="已完成 ${lane.done.length}/${total} 个故事">${lane.done.length}/${total}<span class="pd">${dots}</span></span>
+        <span class="lanemeta" title="${esc(f.blocked_reason || '')}">${esc(meta)}</span>
+        <div class="grow"></div>
+        ${laneAction(lane)}
+        <button class="ghost xs" data-cmd="foldlane" data-id="${esc(f.workflow)}" title="${shut ? '展开这条泳道' : '收起这条泳道'}">${shut ? '▸' : '▾'}</button>
+      </header>
+      ${shut ? '' : laneCells(lane)}
+    </section>`;
+  }
+
+  function inboxWhy(lane) {
+    if (lane.design.length) return `${lane.design.length} 份设计等你批准`;
+    if (lane.stuck.length) return lane.stuck[0].blocked_reason || '任务暂停，等你决定';
+    if (lane.flow.blocked) return lane.flow.blocked_reason || '等你决定';
+    return '等你处理';
+  }
+
+  function inboxHtml(lanes) {
+    const list = lanes.filter((l) => l.stage === 'you').sort((a, b) => a.since - b.since);
+    if (!list.length) return '';
+    const now = Date.now() / 1000;
+    return `<div class="inbox">
+      <header>你的待办 · ${list.length}<span>按卡最后变动时间，最老的在上面</span></header>
+      ${list.map((l) => `<div class="itask">
+        <span class="iage">${esc(l.since ? ageText(now - l.since) : '已停')}</span>
+        <b>${esc(l.flow.workflow_name || '')}</b>
+        <span class="iwhy">${esc(inboxWhy(l))}</span>
+        ${laneAction(l, true)}
+      </div>`).join('')}
+    </div>`;
+  }
+
+  /* ---------- 耗时统计 ---------- */
+  const TIMING_STATE = {
+    pending: '排队', planning: '等方案', draft: '待发', executing: '执行中',
+    cli_running: '等 CLI', web_running: '等网页端', reviewing: '待审阅',
+    cli_unknown: '待核对', paused: '暂停', accepted: '已验收', stopped: '已停止', failed: '失败',
+  };
+
+  function durText(sec) {
+    const s = Math.max(0, Math.round(sec || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m${String(s % 60).padStart(2, '0')}s`;
+    return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`;
+  }
+
+  function timingHtml() {
+    const t = S && S.timing;
+    if (!t || !t.rows || !t.rows.length) return '';
+    const groups = (t.items || []).map((it) => {
+      const mine = t.rows.filter((r) => (r.item || '未挂故事') === it.id);
+      const body = mine.map((r) => `<tr>
+          <td>${esc(displayId(r.id, t.id))}</td>
+          <td>${esc(String(r.title || '').slice(0, 42))}</td>
+          <td>${esc(TIMING_STATE[r.state] || r.state)}</td>
+          <td>${durText(r.seconds)}</td>
+          <td>${durText(r.executor)}</td>
+          <td>${durText(r.review)}</td></tr>`).join('');
+      return `<details class="tim" ${mine.some((r) => r.running) ? 'open' : ''}>
+        <summary><b>${esc(it.title || '未挂故事')}</b>
+          <span class="muted">${durText(it.seconds)} · ${it.done}/${it.tasks} 个任务 · 执行 ${durText(it.executor)} · 审阅 ${durText(it.review)}</span></summary>
+        <table><thead><tr><th>任务</th><th>目标</th><th>状态</th><th>总耗时</th><th>执行</th><th>审阅</th></tr></thead>
+        <tbody>${body}</tbody></table>
+      </details>`;
+    }).join('');
+    return `<div class="card">
+        <h2 style="margin:0 0 4px">耗时统计</h2>
+        <div class="muted">项目累计 ${durText(t.seconds)} · 日历跨度 ${durText(t.span)} · ${t.tasks} 个任务（${t.running} 个在跑）· 执行 ${durText(t.executor)} · 审阅 ${durText(t.review)}</div>
+        <div style="margin-top:10px">${groups}</div>
+      </div>`;
+  }
+
   function boardHtml() {
     const b = S && S.board;
     if (!b || !b.columns) {
@@ -139,39 +384,49 @@
     const q = ui.q.trim().toLowerCase();
     const keep = (c) => (!ui.wf || c.workflow === ui.wf)
       && (!q || `${displayId(c.id, c.workflow)} ${c.title || ''}`.toLowerCase().includes(q));
-    const cols = b.columns.map((col) => {
-      const cards = col.cards.filter(keep);
-      const over = col.key === 'running' && cards.length > 1;
-      return `<section class="col${cards.length ? '' : ' empty'}">
-        <header><span class="dot" style="background:var(--${col.key})"></span>${esc(col.label)}
-          <b>${cards.length}</b>${col.wip ? `<em class="${over ? 'over' : ''}">WIP ${cards.length}/${col.wip}</em>` : ''}</header>
-        ${cards.length ? cards.map((c) => (c.type === 'story' ? storyCard(c) : storyCard(c))).join('') : '<div class="col-empty">暂无卡片</div>'}
-      </section>`;
-    }).join('');
-    const flows = b.flows || [];
-    const flowStrip = flows.length ? `<div class="flowstrip">
-      ${flows.map((f) => `<button class="flow${f.blocked ? ' blocked' : ''}" data-cmd="go" data-tab="task" title="${esc(f.blocked_reason || '')}">
-        <span class="dot" style="background:var(--${f.status})"></span>${esc(f.name || f.title || '')}
-        <em>${esc(stateText(f.state))}${f.round ? ` · 第 ${f.round} 轮` : ''}</em>
-      </button>`).join('')}
-    </div>` : '';
-    const wfOptions = [`<option value="">全部项目</option>`]
-      .concat((S.workflows || []).map((w) => `<option value="${esc(w.id)}"${ui.wf === w.id ? ' selected' : ''}>${esc(w.name)}</option>`)).join('');
+    const cards = [];
+    b.columns.forEach((col) => col.cards.forEach((c) => { if (c.type !== 'slice' && keep(c)) cards.push(c); }));
+    const flows = (b.flows || []).filter((f) => !ui.wf || f.workflow === ui.wf);
+    const lanes = laneModel(cards, flows)
+      .sort((a, c) => (STAGE_RANK[a.stage] - STAGE_RANK[c.stage]) || (a.since - c.since));
+    const live = lanes.filter((l) => l.stage !== 'done');
+    const closed = lanes.filter((l) => l.stage === 'done');
+    const need = lanes.filter((l) => l.stage === 'you').length;
+    const running = cards.filter((c) => c.status === 'running').length;
+    const next = cards.find((c) => c.status === 'ready');
     return `<div class="card">
         <div class="row">
           <div class="grow"><h2 style="margin:0">工作看板</h2>
-            <div class="muted">${b.count} 条需求 · ${b.slices || 0} 个切片 · ${b.workflow_count} 个项目 · 阻塞 ${b.blocked}</div></div>
+            <div class="muted">${b.workflow_count} 个项目 · ${b.count} 条故事 · ${b.slices || 0} 个切片　|　项目只换灯不换位置，切片是唯一在四步里走的对象</div></div>
           ${b.archivable ? `<button class="sm ok" data-cmd="item" data-payload='{"archive_done":true}'>归档已完成 ${b.archivable}</button>` : ''}
           ${b.archived ? `<span class="pill mute">已归档 ${b.archived}</span>` : ''}
           <button class="primary sm" data-cmd="go" data-tab="setup">+ 新建故事</button>
         </div>
         <div class="row filters">
           <input type="search" id="boardQ" value="${esc(ui.q)}" placeholder="搜卡号或标题">
-          <select id="boardWf">${wfOptions}</select>
         </div>
       </div>
-      ${flowStrip}
-      <div class="board" style="margin-top:12px">${cols}</div>`;
+      <div class="lsum">
+        <span class="s you">等你 <b>${need}</b></span>
+        <span class="s">在跑 <b>${running}/1</b></span>
+        <span class="s">排产 <b>${lanes.filter((l) => l.stage === 'queue').length}</b></span>
+        <span class="s">收口 <b>${closed.length}</b></span>
+        <span class="s next">下一张 <b>${next ? esc(displayId(next.id, next.workflow)) + ' ' + esc(String(next.title || '').slice(0, 18)) : '暂无待执行切片'}</b></span>
+      </div>
+      ${inboxHtml(lanes)}
+      <div class="lanes">
+        <div class="lhead">
+          <div>待拆 / 待执行 <b>${cards.filter((c) => ['backlog', 'design', 'ready'].includes(c.status)).length}</b></div>
+          <div>执行中 <b>${running}</b><em>全系统同时只跑 1 个</em></div>
+          <div>待验收 <b>${cards.filter((c) => c.status === 'review').length}</b></div>
+        </div>
+        ${live.length ? live.map(laneHtml).join('') : '<div class="lempty" style="padding:18px">没有在推进的泳道</div>'}
+      </div>
+      ${closed.length ? `<div class="lclosed">
+        <span class="t">收口 ${closed.length} 个项目</span>
+        ${closed.map((l) => `<span class="item">${esc(l.flow.workflow_name)} <em>${l.mine.length ? `${l.done.length}/${l.mine.length} 故事` : '已归档'}</em></span>`).join('')}
+      </div>` : ''}
+      ${timingHtml()}`;
   }
 
   /* ---------- 立项 ---------- */
@@ -249,6 +504,7 @@
     const attention = S.attention ? `<div class="notice warn">
         <div>${esc(S.attention_reason || '这一步需要人工处理')}</div>
         <div class="row" style="margin-top:10px">
+          ${buttons.rerun ? '<button class="sm primary" data-cmd="rerun">重跑本轮</button>' : ''}
           <button class="sm primary" data-cmd="retry">重试自动</button>
           <button class="sm" data-cmd="stepmanual">只这一步手动</button>
           <button class="sm danger" data-cmd="control" data-payload='{"action":"stopped"}'>停止本地任务</button>
@@ -271,6 +527,7 @@
           <button class="sm danger" data-cmd="control" data-payload='{"action":"stopped"}'>先停着，我稍后处理</button>
         </div></div>` : '';
     const controls = (task.id && (act.pause || act.resume || act.extend)) ? `<div class="row" style="margin-top:10px">
+        ${buttons.rerun ? '<button class="sm" data-cmd="rerun">重跑本轮</button>' : ''}
         ${act.pause ? '<button class="sm" data-cmd="control" data-payload=\'{"action":"pause"}\'>暂停</button>' : ''}
         ${act.resume ? '<button class="sm primary" data-cmd="control" data-payload=\'{"action":"resume"}\'>继续</button>' : ''}
         ${act.extend ? '<button class="sm" data-cmd="extend" data-payload=\'{"minutes":30}\'>延长 30 分钟</button>' : ''}
@@ -292,7 +549,11 @@
             data-payload='${esc(JSON.stringify({ key: r.key }))}' title="${esc(r.hint || '')}">${esc(r.label)}</button>`).join('')}</div>
         <div class="muted" style="margin-top:8px">${S.repairs.map((r) => esc(r.label + '：' + (r.hint || ''))).join('<br>')}</div>
       </div>` : '';
-    return `${attention}${expired}${challenge}${attention2}
+    return `<div class="backrow">
+        <button class="sm" data-cmd="goboard" title="回到看板（Esc 也行）">‹ 返回看板</button>
+        <span class="who">${esc(S.workflow?.name || '')}${task.round ? ` · 第 ${task.round} 轮` : ''}</span>
+      </div>
+      ${attention}${expired}${challenge}${attention2}
       <div class="card">
         <div class="row">
           <div class="grow">
@@ -385,14 +646,14 @@
         <h2>工作流</h2>
         <div class="row">
           <button data-cmd="export">导出执行记录 ZIP</button>
-          ${S.workflow?.chatgpt ? `<button data-cmd="openchatgpt">打开绑定的 ${esc(P)}</button>` : ''}
+          ${S.workflow?.chatgpt ? `<button data-cmd="openchatgpt">打开绑定的 ${esc(plannerName())}</button>` : ''}
           <button data-cmd="repair" data-payload='{"key":"clean_browser"}' title="投递报 page closed 时点这里">清理专用浏览器</button>
         </div>
       </div>`;
   }
 
   function executorForm() {
-    if (!S.workflow) return '<div class="muted">先在顶部选一个工作流。</div>';
+    if (!S.workflow) return '<div class="muted">先在看板上点一个项目，再回来改它的执行端。</div>';
     const cli = S.workflow.cli || {};
     const kind = S.workflow.executor_type || cli.type || 'doubao';
     const options = (S.executors || []).map((item) =>
@@ -415,6 +676,7 @@
     item_started: '卡片开工', item_released: '卡片释放', item_blocked: '卡片阻塞',
     item_unblocked: '解除阻塞', item_moved: '卡片移动', web_filled: '已填入网页',
     auto_retry: '自动救场', repair: '要求重发', draft_saved: '草稿已存',
+    rerun: '重跑本轮', executor_aborted: '执行端没交结果', executor_delivery: '按交付转审阅',
   };
 
   const clock = (at) => {
@@ -425,7 +687,6 @@
   function logHtml() {
     return `<div class="card">
       <div class="logbar">
-        <b>实时日志</b>
         <span class="muted" id="logMeta">${logs.lines.length} 条 · 全部工作流</span>
         <div class="grow"></div>
         <button class="sm" data-cmd="loglive">${logs.live ? '暂停' : '继续'}</button>
@@ -458,7 +719,7 @@
 
   async function logTick() {
     if (logs.busy) return;
-    if (tab !== 'log' || !logs.live) return;
+    if (modal !== 'log' || !logs.live) return;
     logs.busy = true;
     try {
       const result = await api('/act', { cmd: 'logs', payload: { since: logs.since } });
@@ -475,6 +736,66 @@
       logs.busy = false;
       clearTimeout(logs.timer);
       logs.timer = setTimeout(logTick, 1500);
+    }
+  }
+
+  /* ---------- 弹窗：立项 / 日志 / 设置 ---------- */
+  // 不再有 tab 菜单：这三个入口是顶栏按钮，点开就在这层里干活，关掉回到原页面。
+  const MODALS = {
+    setup: { title: '立项', sub: '把一句诉求变成故事与切片' },
+    log: { title: '实时日志', sub: '全部工作流的事件流' },
+    more: { title: '设置', sub: '执行端 · 连接 · 归档' },
+  };
+  let modal = '';
+
+  function modalBody(kind) {
+    if (kind === 'setup') return setupHtml();
+    if (kind === 'log') return logHtml();
+    if (kind === 'more') return moreHtml();
+    return '';
+  }
+
+  function paintModal() {
+    const root = $('#modal');
+    if (!root) return;
+    if (!modal) { root.hidden = true; root.dataset.pane = ''; return; }
+    const meta = MODALS[modal] || { title: '', sub: '' };
+    root.dataset.pane = modal;
+    $('#mtitle').textContent = meta.title;
+    $('#msub').textContent = meta.sub;
+    const body = $('#mbody');
+    // 日志靠增量追加，整块重画会把滚动位置和展开的行冲掉，所以骨架只搭一次。
+    if (modal === 'log') {
+      if (!document.getElementById('logpane')) { body.innerHTML = logHtml(); renderLogs(); }
+    } else {
+      body.innerHTML = modalBody(modal);
+    }
+    if (root.hidden) root.hidden = false;
+  }
+
+  function openModal(kind) {
+    if (!MODALS[kind]) return;
+    modal = kind;
+    paintModal();
+    // 弹窗里也要能续上正在填的输入
+    const first = $('#mbody input:not([type=file]), #mbody textarea');
+    if (first && kind !== 'log') setTimeout(() => first.focus({ preventScroll: true }), 30);
+    if (kind === 'log') logTick();
+  }
+
+  function closeModal() {
+    if (!modal) return;
+    modal = '';
+    paintModal();
+  }
+
+  function setTab(next) {
+    tab = next === 'task' ? 'task' : 'board';
+    location.hash = tab === 'task' ? 'task' : '';
+    paint();
+    if (tab === 'task') {
+      const main = document.querySelector('main');
+      if (main) main.scrollTop = 0;
     }
   }
 
@@ -526,27 +847,16 @@
       const key = el.id || `q:${el.dataset.q}`;
       if (el.value) stash[key] = el.value;
     });
-    const select = $('#wf');
-    const current = S.workflow?.id || '';
-    const names = (S.workflows || []).map((w) => w.id + '|' + w.name).join(',');
-    if (select.dataset.signature !== names) {
-      select.dataset.signature = names;
-      select.innerHTML = (S.workflows || []).map((w) =>
-        `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join('') || '<option>暂无工作流</option>';
-    }
-    if (current && select.value !== current) select.value = current;
+    // 项目不再用下拉切：看板上点卡片就进那个项目，这里只显示当前在哪个项目。
+    const label = $('#wfName');
+    if (label) label.textContent = S.workflow?.name || '未选项目';
 
-    // 只重画当前这一页；其余页留着旧的，切过去时 setTab 会重画。
-    const draw = { board: boardHtml, setup: setupHtml, task: taskHtml, more: moreHtml }[tab];
+    // 只重画当前这一页；另一页留着旧的，切过去时会重画。
+    const draw = { board: boardHtml, task: taskHtml }[tab];
     if (draw) views[tab].innerHTML = draw();
-    // 日志页只在第一次进来时搭骨架：之后靠增量往 <div id=logpane> 里追加，
-    // 整页重画会把滚动位置和选中内容冲掉。
-    if (tab === 'log' && !document.getElementById('logpane')) {
-      views.log.innerHTML = logHtml();
-      renderLogs();
-    }
     for (const [key, node] of Object.entries(views)) node.classList.toggle('on', key === tab);
-    document.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+    // 弹窗开着也要跟着数据更新；编辑输入框时上面已经提前 return，不会把字冲掉。
+    paintModal();
     document.querySelectorAll(`${FIELD_KEEP},[data-q]`).forEach((el) => {
       const key = el.id || `q:${el.dataset.q}`;
       if (!el.value && stash[key]) el.value = stash[key];
@@ -564,17 +874,11 @@
     }
   }
 
-  function setTab(next) {
-    tab = next;
-    location.hash = next;
-    paint();
-    if (next === 'log') logTick();
-  }
-
   /* ---------- 事件 ---------- */
   document.addEventListener('click', async (event) => {
-    const tabButton = event.target.closest('[data-tab]');
-    if (tabButton) { setTab(tabButton.dataset.tab); return; }
+    // 顶栏按钮：dialog 用一个 data-modal 属性就够，不用给每个入口写一套逻辑。
+    const opener = event.target.closest('[data-modal]');
+    if (opener && opener.dataset.modal) { openModal(opener.dataset.modal); return; }
     const logRow = event.target.closest('#logpane .lrow');
     if (logRow && event.target.classList.contains('lx')) { logRow.classList.toggle('open'); return; }
     const button = event.target.closest('[data-cmd]');
@@ -585,7 +889,15 @@
     try { payload = button.dataset.payload ? JSON.parse(button.dataset.payload) : {}; } catch (e) { payload = {}; }
     if (button.dataset.id) payload.id = button.dataset.id;
 
-    if (cmd === 'go') { setTab(button.dataset.tab || 'board'); return; }
+    if (cmd === 'mclose') { closeModal(); return; }
+    if (cmd === 'goboard') { setTab('board'); return; }
+    // 老按钮里的 data-tab 还指向 setup/log/more，统一折算成弹窗，免得一个个去改模板。
+    if (cmd === 'go') {
+      const to = button.dataset.tab || 'board';
+      if (MODALS[to]) openModal(to); else setTab(to);
+      return;
+    }
+    if (cmd === 'theme') { toast(toggleTheme() === 'dark' ? '已切到深色' : '已切到浅色'); return; }
     if (cmd === 'loglive') {
       logs.live = !logs.live;
       button.textContent = logs.live ? '暂停' : '继续';
@@ -617,6 +929,25 @@
       const key = button.dataset.id;
       if (ui.open.has(key)) ui.open.delete(key); else ui.open.add(key);
       paint();
+      return;
+    }
+    if (cmd === 'foldlane') {
+      const id = button.dataset.id;
+      if (folded().has(id)) ui.folded.delete(id); else ui.folded.add(id);
+      saveFolded();
+      paint();
+      return;
+    }
+    if (cmd === 'approveall') {
+      let ids = [];
+      try { ids = JSON.parse(button.dataset.ids || '[]'); } catch (e) { ids = []; }
+      if (!ids.length) { toast('没有待批准的设计'); return; }
+      let ok = 0;
+      for (const id of ids) {
+        const result = await act('item', { id, status: 'ready' });
+        if (result) ok += 1;
+      }
+      toast(`已批准 ${ok} 份设计`);
       return;
     }
     if (cmd === 'setup_new') {
@@ -681,9 +1012,15 @@
   });
 
   document.addEventListener('change', async (event) => {
-    if (event.target.id === 'wf') { await act('select', { id: event.target.value }); return; }
-    if (event.target.id === 'boardWf') { ui.wf = event.target.value; paint(); return; }
     if (event.target.id === 'wfFilter') { await act('select', { id: event.target.value }); return; }
+    // 泳道头上换执行端：只重建这个项目的 CLI 绑定，不动轮次与投递方式。
+    if (event.target.dataset && event.target.dataset.wfexec) {
+      const kind = event.target.value;
+      const hit = (S.executors || []).find((e) => e.kind === kind);
+      await act('workflow_bind', { id: event.target.dataset.wfexec, executor_type: kind },
+        `执行端已换成 ${(hit && hit.label) || kind}`);
+      return;
+    }
     if (event.target.id === 'upload') {
       const files = [...event.target.files];
       for (const file of files) {
@@ -716,7 +1053,15 @@
     setTimeout(() => { if (!typing()) paint(); }, 150);
   });
 
-  window.addEventListener('hashchange', () => { setTab(location.hash.replace('#', '') || 'board'); });
+  // 浏览器后退/前进只认两页：看板和任务。旧书签里的 #setup / #log 落到看板。
+  window.addEventListener('hashchange', () => { setTab(location.hash.replace('#', '')); });
+
+  // Esc：先关弹窗；没弹窗时从任务页退回看板。一路都有回头路。
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (modal) { closeModal(); return; }
+    if (tab === 'task') setTab('board');
+  });
 
   async function poll() {
     try {
@@ -735,7 +1080,6 @@
     }
   }
 
-  if (!['board', 'setup', 'task', 'log', 'more'].includes(tab)) tab = 'board';
+  setTab(location.hash.replace('#', '') === 'task' ? 'task' : 'board');
   poll();
-  if (tab === 'log') logTick();
 })();

@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -96,7 +97,7 @@ def stage(project, run_id, items, get_path, text):
         f"交付附件最多 {DELIVERY_FILES} 个，超过视为不合格。"
         "多张截图、对比图或过程图必须先拼接成一张拼图/长图，只保留信息量最高的机位；"
         "禁止把同一组的多张图片分开交付。"
-        "不要上传视频；需要动态证据时交付 GIF，或把关键帧拼进同一张图。"
+        "不要交付 GIF（规划端只读得到第一帧）：动态证据用 3–6 帧关键帧拼成一张图，确需连续画面时给 10 MB 以内的 mp4。"
         "多个文本、数据、日志合并成一份 Markdown 报告；不要单独交付原始日志、CSV、JSON、缩略图和重复截图，"
         "除非用户明确要求逐个文件交付。"
         "请保留原扩展名。交付文件写完后再结束任务。",
@@ -135,14 +136,55 @@ def start(argv, project, binding, payload, logs):
     if len(prompt) > MAX_INPUT_CHARS:
         raise ValueError(f"草稿超过 Antigravity CLI 的命令行上限（{MAX_INPUT_CHARS} 字），请缩短正文")
     args = argv + arguments(binding, prompt)
+    args += ["--log-file", str(logs / "agy.log")]
     with (logs / "stdout.jsonl").open("xb") as stdout, (logs / "stderr.log").open("xb") as stderr:
         return subprocess.Popen(args, cwd=project, stdin=subprocess.DEVNULL,
                                 stdout=stdout, stderr=stderr, creationflags=NO_WINDOW)
 
 
+CREATED = re.compile(r"Created conversation ([0-9a-fA-F-]{36})")
+
+
+def started_session(since, log=None, timeout=2.5):
+    """启动即绑定：会话一建出来就认下，不必等结尾那行 JSON。
+
+    json 模式整轮不吐字，进程半路消失就再也拿不到 conversation_id。会话本身在
+    开跑几秒内就建好：自己的日志里有一行 `Created conversation <uuid>`，会话库
+    也会落一个 <uuid>.db。两处任取其一，后面的补收、续跑都不用再靠回执。
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        found = _session_from(log, since)
+        if found:
+            return found
+        if time.monotonic() >= deadline:
+            return ""
+        time.sleep(0.15)
+
+
+def _session_from(log, since):
+    if log is not None:
+        # 有本轮自己的日志就只认它：绝不回头去全局会话目录里猜，
+        # 否则别的任务、甚至用户手工开的会话都会被认成本轮。
+        try:
+            text = Path(log).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        match = CREATED.search(text)
+        return match.group(1).lower() if match and valid_session(match.group(1)) else ""
+    newest = ("", 0.0)
+    try:
+        for path in (store() / "conversations").glob("*.db"):
+            stamp = path.stat().st_mtime
+            if stamp >= since - 2 and stamp > newest[1] and valid_session(path.stem):
+                newest = (path.stem, stamp)
+    except OSError:
+        return ""
+    return newest[0]
+
+
 def claim(logs):
     import msvcrt
-
     logs.mkdir(parents=True, exist_ok=True)
     lock = (logs / "owner.lock").open("a+b")
     try:

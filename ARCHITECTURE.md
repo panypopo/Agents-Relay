@@ -122,7 +122,7 @@ agy -p "<正文>" --output-format json --print-timeout 0s [--conversation <uuid>
 ```
 
 - `--output-format json` 在结束时只打一行 JSON：`conversation_id`、`status`（`SUCCESS` 才算成功）、`response`（正文）、`duration_seconds`、`num_turns`、`usage`；诊断信息走 stderr。解析取最后一条合法回执。
-- 会话：不传 `--conversation` 就新开，终态把 `conversation_id` 写回绑定；已绑定时传入并与返回值比对。**会话 ID 写错时 agy 只在 stderr 警告然后悄悄另开新会话**，所以必须按绑定值拦住，否则会把别人的一轮当成这轮的结果。
+- 会话：不传 `--conversation` 就新开，**启动即绑定**——派发时带上 `--log-file <日志目录>/agy.log`，进程起来后从日志里的 `Created conversation <uuid>`（兜底扫 `conversations/*.db` 的落盘时间）认出本轮会话并立刻写回任务与工作流，不等结尾回执；已绑定时传入并与返回值比对。agy 的 JSON 模式整轮不吐字，等回执等于把会话 ID 押在最后一行上——进程半路消失就永久丢失，任务只能被重发、再开一个新会话。**会话 ID 写错时 agy 只在 stderr 警告然后悄悄另开新会话**，所以必须按绑定值拦住，否则会把别人的一轮当成这轮的结果。
 - 模型：`cli.model` 存裸模型 ID（如 `gemini-4-hydrogen-high`，可用 `agy models` 查），**不带 provider 前缀**，与 OpenCode 的 `provider/model` 写法不同；校验按执行端分流（`relay.model_rule`）。
 - 权限：默认带 `--dangerously-skip-permissions`（放行工具调用，对应豆包的 `ask_risky` / OpenCode 的 `--auto`）；`cli.auto=False` 时去掉，写文件会停下来等授权，界面上表现为需要人工。
 - 补收：agy 没有 `session export`，直接只读打开它的单会话库 `~/.gemini/antigravity-cli/conversations/<id>.db`，取最后一条 `step_type=15`（模型步骤）里 protobuf `field 20.1` 的正文。会话列表读同目录的 `conversation_summaries.db`，按 `workspace_uris` 过滤到当前项目。

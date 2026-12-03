@@ -68,6 +68,8 @@ def state_label(state, config=None, filling=False):
     template = "填充{planner}网页" if filling else STATES.get(state, "暂无任务")
     return template.format(planner=gap(planner_name(config)), executor=gap(executor_name(config)))
 MODES = {"manual": "手动中转", "guided": "协议辅助"}
+# 规划端回了正文却没带控制区时，用这句话按协议催一次；也拿它当「这一轮已经催过」的标记。
+PROTOCOL_NUDGE = "上一条回复没有控制区"
 CHATGPT_POLL_SECONDS = 60
 # 自动投递失败先自己重试几次再叫人：网页/浏览器抖动是最常见的原因，
 # 每次抖动都弹给人，自动化就失去意义了。
@@ -99,12 +101,16 @@ EVENTS = {
     "accept": "验收通过", "stop": "停止", "stopped": "停止", "skipped": "跳过本轮",
     "partial": "登记部分发送并停止", "extended": "延长时限",
     "cli_started": "投递执行端", "cli_problem": "执行端待核对", "cli_takeover": "接管执行端结果",
+    "cli_bound": "启动即绑定会话",
     "cli_enabled": "恢复执行端自动发送",
     "web_started": "投递网页端", "web_problem": "网页端待核对",
     "web_fill_started": "填入网页端", "web_filled": "已填入网页端",
     "history_problem": "读取执行端最新回复失败",
     "planner_history_problem": "读取规划端最新回复失败",
     "auto_enabled": "启用后续自动投递",
+    "rerun": "重跑本轮执行",
+    "executor_aborted": "执行端没交结果",
+    "executor_delivery": "按交付转审阅",
 }
 BACKENDS = ("桌面手动发送", "CLI 绑定已有会话", "CLI 首轮新建会话")
 WEB_SEND = ("手动发送", "确认草稿后自动上传并发送", "执行端完成后自动发送回执和附件")
@@ -464,6 +470,7 @@ class App:
         self.planners = runtime.planner_registry(relay)
         self.executors = runtime.executor_registry(relay)
         self.workflow = self.task = None
+        self.timing, self.timing_at = {}, 0.0
         self.files = []
         self.history_items = []
         self.setup_items = []
@@ -754,6 +761,9 @@ class App:
         labels["mode_auto"], labels["mode_manual"] = "自动", "手动"
         labels["retry"], labels["stepmanual"], labels["resumeauto"] = "重试自动", "只这一步手动", "恢复自动"
         buttons["retry"] = buttons["stepmanual"] = buttons["resumeauto"] = True
+        labels["rerun"] = "重跑本轮"
+        buttons["rerun"] = bool(task and state in {"paused", "draft"} and (config or {}).get("cli")
+                               and self.relay.last_work(task))
         mode = run_mode(config)
         attention = needs_human(task) if task else False
         step_manual = bool(task.get("step_manual")) if task else False
@@ -805,7 +815,23 @@ class App:
             "repairs": self.web_repairs(task),
             "labels": labels, "history": history, "latest": latest,
             "board": self.web_board(), "setups": self.web_setups(),
+            "timing": self.web_timing(),
         }
+
+    def web_timing(self):
+        """耗时统计：算一次要扫全部事件，缓存 20 秒，别每个 tick 都重扫。"""
+        if not self.workflow:
+            return {}
+        key = self.workflow["id"]
+        now = time.time()
+        if self.timing and self.timing.get("id") == key and now - self.timing_at < 20:
+            return self.timing
+        try:
+            self.timing = self.relay.timings(key, now)
+        except (OSError, ValueError, KeyError):
+            return self.timing or {}
+        self.timing_at = now
+        return self.timing
 
     def web_challenge(self, task):
         """网页停在人机验证时，界面要直接说清“去点一下”，而不是一句“发送失败”。"""
@@ -1077,6 +1103,13 @@ class App:
             return None
         if cmd == "retry":
             self.retry_attention()
+            return None
+        if cmd == "rerun":
+            task = self.actual_task()
+            if not task:
+                raise ValueError("当前没有正在进行的任务")
+            self.task = self.relay.control(task, "rerun")
+            self.refresh()
             return None
         if cmd == "stepmanual":
             self.step_manual()
@@ -1363,12 +1396,18 @@ class App:
         if kind not in enabled:
             raise ValueError("这个执行端还没有接入")
         old = workflow.get("cli") or {}
-        session = str(payload.get("session") or "").strip()
+        same_type = (old.get("type") or "") == kind
+        # 同一厂商留空 = 沿用旧会话/模型（泳道头只点了个下拉，不该把会话 ID 抹掉）；
+        # 换了厂商留空 = 清空，旧会话 ID 不能跨厂商沿用。
+        session = str(payload.get("session") or "").strip() or (str(old.get("session") or "") if same_type else "")
+        model = payload.get("model")
+        if not model and same_type:
+            model = old.get("model")
         if old.get("type") and old.get("type") != kind and session == str(old.get("session") or ""):
-            session = ""  # 换了厂商，旧会话 ID 不能沿用
+            session = ""
         self.relay.bind_executor(workflow["id"], kind,
                                  project=str(payload.get("project") or old.get("project") or ""),
-                                 session=session, model=payload.get("model"))
+                                 session=session, model=model)
         self.load_workflows(workflow["id"])
         self.refresh()
         return {"id": workflow["id"], "executor": kind}
@@ -1445,7 +1484,12 @@ class App:
 
     def error(self, error_type, error, traceback):
         messagebox.showerror("操作未完成", str(error), parent=self.root)
-        self.refresh()
+        try:
+            self.refresh()
+        except Exception:  # noqa: BLE001
+            # 刷新再出错不能把整个程序带走：一条脏事件不该让人以为“服务挂了”。
+            import traceback as _trace
+            self.debug_note("刷新失败（界面保持原样）：" + _trace.format_exc(limit=3).replace("\n", " | "))
 
     def load_workflows(self, selected=None):
         self.workflows = self.relay.workflows()
@@ -2558,6 +2602,11 @@ class App:
                 self.auto_fail[task_id] = fails
                 # 每失败一次就拉长间隔：否则同一张旧回复会让人看着它每 60 秒开一次浏览器。
                 self.auto_next[task_id] = time.monotonic() + CHATGPT_POLL_SECONDS * min(fails, 5)
+                if fails == 3 and not self.protocol_nudged(current):
+                    # 新回复明明在、却不带本轮任务号：规划端没按协议回。
+                    # 光重读同一条消息等一晚上也没用，按协议催它一次。
+                    self.nudge_protocol(current)
+                    return
                 if fails >= 8:
                     self.relay.attention(
                         current, f"{planner_name(current.get('config'))} 最新回复不是本轮结果（没带本轮任务号），请核对会话后重试")
@@ -2587,6 +2636,30 @@ class App:
     def mentions_task(self, task_id, payload):
         """回复里有没有本轮任务号：模型抄漏末位也认（前缀 8 位对上就算）。"""
         return task_id in payload or (task_id[:8] and task_id[:8] in payload)
+
+    def protocol_nudged(self, task):
+        return any(PROTOCOL_NUDGE in str(note.get("text") or "") for note in (task.get("notes") or []))
+
+    def nudge_protocol(self, task):
+        """规划端回了正文却没按协议带控制区：把协议摆到它面前再要一次。
+
+        不这么做，流程只会一直重读同一条消息，看着像「等审阅」，其实一晚上没动静。
+        """
+        nudge = (f"{PROTOCOL_NUDGE}，流程读不到这一轮的决定。请只重发一次协议，正文另起：\n"
+                 "[RELAY_CONTROL]\nACTION=（ACCEPT / REWORK / EXECUTE / STOP / PAUSE）\n"
+                 f"WORKFLOW_ID={task['config']['id']}\nTASK_ID={task['id']}\n"
+                 f"ROUND={task.get('round') or 1}\n[/RELAY_CONTROL]\n"
+                 "正文只写下一轮要做什么，或只写验收结论；不要再复述上一轮的报告。")
+        try:
+            nudged = self.relay.intervene(task, nudge)
+        except (OSError, ValueError, KeyError) as error:
+            self.debug_note(f"按协议催规划端失败：{error}")
+            return
+        self.auto_fail[task["id"]] = 0
+        if self.workflow and nudged["config"]["id"] == self.workflow["id"]:
+            self.task = nudged
+        self.debug_note(f"规划端回复没带控制区，已按协议催一次：{task['id'][:8]}")
+        self.refresh()
 
     def last_planner_message_id(self, task):
         for event in reversed(self.relay.events(task["id"])):
@@ -2818,7 +2891,7 @@ class App:
                 details = event["data"]
                 moment = datetime.fromtimestamp(event["at"]).strftime("%m-%d %H:%M:%S")
                 self.history_items.append(event)
-                self.history.insert("end", f"{moment} · {entry['id'][:8]} · 第 {details['round']} 轮 · {event_title(event)}")
+                self.history.insert("end", f"{moment} · {entry['id'][:8]} · 第 {details.get('round', entry.get('round', '?'))} 轮 · {event_title(event)}")
         for side, widget in self.latest.items():
             latest = next((event for event in self.history_items
                            if event["data"].get("source") == side and "raw" in event["data"]), None)

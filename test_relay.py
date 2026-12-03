@@ -21,7 +21,8 @@ import runtime
 from adapters import ExecutorAdapter, PlannerAdapter
 from chatgpt_web import ChatGPTWeb
 from cli_dispatch import AntigravityDispatch, DoubaoDispatch, OpencodeDispatch
-from relay import AttachmentOutsideRoots, Relay, transition_ok, valid_link
+from relay import (AttachmentOutsideRoots, Relay, draft as new_draft, encode, send_fingerprint,
+                   transition_ok, uid, valid_link)
 
 
 class RelayTests(unittest.TestCase):
@@ -708,7 +709,7 @@ class RelayTests(unittest.TestCase):
         self.assertIn(b"trace.log", prompt)
         self.assertIn("交付附件最多 4 个".encode("utf-8"), prompt)
         self.assertIn("拼接成一张拼图".encode("utf-8"), prompt)
-        self.assertIn("不要上传视频".encode("utf-8"), prompt)
+        self.assertIn("10 MB 以内的 mp4".encode("utf-8"), prompt)
         self.assertNotIn(str(self.directory).encode("utf-8"), prompt)
         staged = output.parent / "input" / "1" / "trace.log"
         self.assertEqual(staged.read_bytes(), source.read_bytes())
@@ -840,8 +841,8 @@ class RelayTests(unittest.TestCase):
         self.assertIn("补收", lost["reason"])
         self.assertEqual(lost["auto_retry"], 1)
 
-    def test_stalled_cli_is_closed_as_delivery_instead_of_waiting_forever(self):
-        """进程还活着但十几分钟零输出：判卡死，按本轮产物结账，别一直显示“等待本地 CLI”。"""
+    def test_silent_live_cli_is_never_closed_for_silence(self):
+        """豆包一轮最长能跑两小时：进程还在，就算一小时没吭声也不能收掉它。"""
         running = self.relay.copy_ready(self.cli_task("卡死", "session-hung"), cli=True)
         logs = self.relay.cli_logs(running)
         logs.mkdir(parents=True, exist_ok=True)
@@ -859,13 +860,52 @@ class RelayTests(unittest.TestCase):
         hung = Mock(pid=4321)
         hung.poll.return_value = None
         dispatch.processes[running["id"]] = hung
-        with patch.object(doubao_cli, "stop") as stopped:
-            done = dispatch.poll(self.relay.get_task(running["id"]))
-        stopped.assert_called_once()
-        self.assertEqual(done["state"], "draft")
-        self.assertEqual(done["draft"]["target"], "planner")
-        self.assertIn("草浪已改", done["draft"]["text"])
-        self.assertEqual([f["name"] for f in done["draft"]["files"]], ["SL02-报告.md"])
+        with patch.object(doubao_cli, "stop") as stopped, \
+                patch("cli_dispatch.cpu_seconds", return_value=0.0):
+            kept = dispatch.poll(self.relay.get_task(running["id"]))
+        stopped.assert_not_called()
+        self.assertEqual(kept["state"], "cli_running")
+        self.assertEqual([e["kind"] for e in self.relay.events(kept["id"]) if e["kind"] == "sent"], [])
+
+    def test_live_cli_past_the_round_limit_is_extended_not_killed(self):
+        """到了单轮时限但进程还在跑：先加时交回人，不许直接把正在干活的 CLI 掐掉。"""
+        running = self.relay.copy_ready(self.cli_task("超时还在跑", "session-slow"), cli=True)
+        logs = self.relay.cli_logs(running)
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "stdout.jsonl").write_text(
+            json.dumps({"type": "assistant", "session_id": "session-slow"}) + "\n", encoding="utf-8")
+        stale = time.time() - 7200
+        os.utime(logs / "stdout.jsonl", (stale, stale))
+        overdue = self.relay._change(running, "round_at", {}, round_at=time.time() - 3600)
+
+        dispatch = DoubaoDispatch(self.relay)
+        slow = Mock(pid=4323)
+        slow.poll.return_value = None
+        dispatch.processes[overdue["id"]] = slow
+        with patch.object(doubao_cli, "stop") as stopped, \
+                patch("cli_dispatch.cpu_seconds", return_value=0.0):
+            kept = dispatch.poll(self.relay.get_task(overdue["id"]))
+        stopped.assert_not_called()
+        self.assertEqual(kept["state"], "cli_running")
+        self.assertTrue(kept["manual_attention"])
+        self.assertGreater(kept["round_extension"], overdue["round_at"])
+
+    def test_orphan_with_live_pid_is_left_alone(self):
+        """程序重启过、句柄丢了：落盘 pid 还活着就一直等，不许因为“日志安静很久”把它收掉。"""
+        running = self.relay.copy_ready(self.cli_task("重启后还在跑", "session-live"), cli=True)
+        logs = self.relay.cli_logs(running)
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "stdout.jsonl").write_text(
+            json.dumps({"type": "assistant", "session_id": "session-live"}) + "\n", encoding="utf-8")
+        stale = time.time() - 3600
+        os.utime(logs / "stdout.jsonl", (stale, stale))
+        (logs / "pid.txt").write_text("4321", encoding="utf-8")
+
+        dispatch = DoubaoDispatch(self.relay)
+        with patch("cli_dispatch.pid_alive", return_value=True), \
+                patch.object(doubao_cli, "claim", side_effect=OSError("busy")):
+            kept = dispatch.poll(self.relay.get_task(running["id"]))
+        self.assertEqual(kept["state"], "cli_running")
 
     def test_cli_refused_tool_approval_is_not_success(self):
         running = self.relay.copy_ready(self.cli_task("CLI 审批", "session-approved"), cli=True)
@@ -1063,6 +1103,46 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(executor.label, "Antigravity")
         enabled = {item["kind"]: item["enabled"] for item in runtime.available(runtime.EXECUTORS)}
         self.assertTrue(enabled["antigravity"])
+
+    def test_antigravity_conversation_is_found_before_any_receipt(self):
+        home = self.directory / "agy-bind"
+        (home / "conversations").mkdir(parents=True)
+        stale = home / "conversations" / "11111111-2222-3333-4444-555555555555.db"
+        stale.write_bytes(b"old")
+        os.utime(stale, (time.time() - 3600, time.time() - 3600))
+        fresh = home / "conversations" / "b72fa75e-0665-4310-afcd-dd5d7b363d48.db"
+        fresh.write_bytes(b"new")
+        with patch.dict(os.environ, {"ANTIGRAVITY_CLI_HOME": str(home)}):
+            found = antigravity_cli.started_session(time.time() - 2)
+            empty = antigravity_cli.started_session(time.time() + 60, timeout=0.2)
+        self.assertEqual(found, "b72fa75e-0665-4310-afcd-dd5d7b363d48")
+        self.assertEqual(empty, "")
+
+    def test_antigravity_reads_conversation_from_its_own_log(self):
+        home = self.directory / "agy-log"
+        home.mkdir()
+        log = self.directory / "agy.log"
+        log.write_text(
+            "I1203 11:29:13.500000 68 server.go:2723] Starting language server process\n"
+            "I1203 11:29:19.589884 1 server.go:1269] Created conversation "
+            "b72fa75e-0665-4310-afcd-dd5d7b363d48 (backend=BACKEND_TYPE_UNSPECIFIED)\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"ANTIGRAVITY_CLI_HOME": str(home)}):
+            found = antigravity_cli.started_session(time.time(), log)
+        self.assertEqual(found, "b72fa75e-0665-4310-afcd-dd5d7b363d48")
+
+    def test_cli_bind_records_session_before_the_process_finishes(self):
+        task = self.relay.copy_ready(self.antigravity_task("Antigravity 启动绑定"), cli=True)
+        self.assertEqual(task["state"], "cli_running")
+        self.assertEqual(task["config"]["cli"]["session"], "")
+        bound = self.relay.cli_bind(task, "b72fa75e-0665-4310-afcd-dd5d7b363d48")
+        self.assertEqual(bound["state"], "cli_running")
+        self.assertEqual(bound["config"]["cli"]["session"], "b72fa75e-0665-4310-afcd-dd5d7b363d48")
+        workflow = next(record for record in self.relay.workflows() if record["id"] == bound["config"]["id"])
+        self.assertEqual(workflow["cli"]["session"], "b72fa75e-0665-4310-afcd-dd5d7b363d48")
+        with self.assertRaisesRegex(ValueError, "另一个会话"):
+            self.relay.cli_bind(bound, "99999999-8888-7777-6666-555555555555")
 
     def test_antigravity_receipt_binds_conversation_and_lands_in_review(self):
         task = self.antigravity_task("Antigravity 新会话")
@@ -1428,6 +1508,37 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(event["data"].get("message_id"), "msg_test_01")
         self.assertEqual(captured["state"], "draft")
 
+    def test_timings_roll_up_task_story_and_project(self):
+        task = self.relay.start(self.config, "目标", "planner")
+        task_id = task["id"]
+        base = time.time() + 100_000  # 放在真实事件之后，min/max 才按合成时间轴算
+        with self.relay.db:
+            self.relay.db.execute("DELETE FROM events WHERE task=?", (task_id,))
+        events = [
+            ("start", base, {"round": 1}),
+            ("web_started", base + 10, {"target": "planner", "round": 1}),
+            ("captured", base + 40, {"round": 1}),
+            ("cli_started", base + 50, {"target": "executor", "round": 1}),
+            ("captured", base + 110, {"round": 1}),
+            ("accepted", base + 120, {"round": 1}),
+        ]
+        with self.relay.db:
+            for kind, at, data in events:
+                self.relay.db.execute("INSERT INTO events(task, at, kind, data) VALUES (?, ?, ?, ?)",
+                                      (task_id, at, kind, encode(data)))
+            row = self.relay.db.execute("SELECT data FROM tasks WHERE id=?", (task_id,)).fetchone()
+            stored = json.loads(row["data"])
+            stored["state"] = "accepted"
+            self.relay.db.execute("UPDATE tasks SET data=? WHERE id=?", (encode(stored), task_id))
+        timing = self.relay.timings(self.config["id"], now=base + 999)
+        row = timing["rows"][0]
+        self.assertAlmostEqual(row["seconds"], 120)
+        self.assertAlmostEqual(row["executor"], 60)
+        self.assertAlmostEqual(row["review"], 30)
+        self.assertAlmostEqual(timing["seconds"], 120)
+        self.assertEqual(timing["tasks"], 1)
+        self.assertEqual(timing["items"][0]["tasks"], 1)
+
     def test_prompts_enforce_convergence_and_invest(self):
         planner = protocol.planner_prompt("wf", "task", "做一个最小闭环")
         self.assertIn("INVEST", planner)
@@ -1436,6 +1547,8 @@ class RelayTests(unittest.TestCase):
         review = protocol.review_prompt("wf", "task", 3, "执行报告", 3)
         self.assertIn("禁止 REWORK", review)
         self.assertIn("验收标准", review)
+        self.assertIn("10 MB 以内的 mp4", review)
+        self.assertIn("10 MB 以内的 mp4", planner)
         executor = protocol.executor_prompt("wf", "task", 3, "只做一个任务")
         self.assertIn("只执行这一个任务", executor)
         self.assertIn("交付物写入", executor)
@@ -1795,6 +1908,68 @@ class AbortTests(unittest.TestCase):
         self.assertIn("卵石改成实体了", after["draft"]["text"])
         self.assertEqual(sorted(f["name"] for f in after["draft"]["files"]),
                          sorted(["SL-06-执行报告.md", "SL-06-对照.jpg"]))
+
+    def test_identical_delivery_is_not_offered_as_a_new_round(self):
+        """执行端原封不动交了上一轮的产物：不能当新交付去发审阅，只会撞“已发送”把链停死。"""
+        self.relay.save_workflow(None, "带 CLI-重样", self.link, "独立测试", [self.authorized], "manual",
+                                 3, 20, 40, cli={"project": self.authorized, "session": ""})
+        setup = next(c for c in self.relay.workflows() if c["name"] == "带 CLI-重样")
+        task = self.relay.capture(self.relay.start(setup, ""), "去改矿窑", "planner")
+        work = self.relay.copy_ready(task, cli=True)
+        report, shot = "# 报告\n卵石改成实体了。", b"fake-jpg"
+        output = Path(self.authorized) / ".ai-relay" / work["draft"]["id"] / "output"
+        output.mkdir(parents=True)
+        (output / "SL-06-执行报告.md").write_text(report, encoding="utf-8")
+        (output / "SL-06-对照.jpg").write_bytes(shot)
+        quota = "本月额度已用完，升级到加强套餐"
+        received = self.relay.cli_result(self.relay.get_task(work["id"]), "sess-9", quota, [], [])
+        first = self.relay.resolve(
+            self.relay.copy_ready(self.relay.capture(received, quota, "executor")), True)
+        self.assertEqual(first["state"], "reviewing")
+
+        again = self.relay.control(self.relay.get_task(first["id"]), "rerun")
+        self.assertEqual(again["state"], "draft")
+        self.assertEqual(again["draft"]["target"], "executor")
+        self.assertNotEqual(again["draft"]["id"], work["draft"]["id"])
+        second = self.relay.copy_ready(self.relay.get_task(again["id"]), cli=True)
+        output = Path(self.authorized) / ".ai-relay" / second["draft"]["id"] / "output"
+        output.mkdir(parents=True)
+        (output / "SL-06-执行报告.md").write_text(report, encoding="utf-8")
+        (output / "SL-06-对照.jpg").write_bytes(shot)
+        received = self.relay.cli_result(self.relay.get_task(second["id"]), "sess-9", quota, [], [])
+        after = self.relay.capture(received, quota, "executor")
+        self.assertEqual(after["state"], "paused")
+        self.assertEqual(after["draft"]["target"], "executor")
+        self.assertIn("不算新产出", after["reason"])
+        reviews = [event for event in self.relay.events(after["id"])
+                   if event["kind"] == "sent" and event["data"].get("target") == "planner"]
+        self.assertEqual(len(reviews), 1)
+
+    def test_rerun_works_even_if_the_executor_never_answered(self):
+        """执行端半路被掐、一条回执都没有：工单只落在 cli_started 上，重跑按钮也必须有东西可发。"""
+        self.relay.save_workflow(None, "带 CLI-重跑", self.link, "独立测试", [self.authorized], "manual",
+                                 3, 20, 40, cli={"project": self.authorized, "session": ""})
+        setup = next(c for c in self.relay.workflows() if c["name"] == "带 CLI-重跑")
+        task = self.relay.capture(self.relay.start(setup, ""), "去改矿窑", "planner")
+        work = self.relay.copy_ready(task, cli=True)
+        cut = self.relay.executor_aborted(self.relay.get_task(work["id"]), "agy 15 分钟没有输出")
+        self.assertEqual(cut["state"], "paused")
+        rerun = self.relay.control(cut, "rerun")
+        self.assertEqual(rerun["state"], "draft")
+        self.assertEqual(rerun["draft"]["target"], "executor")
+        self.assertIn("去改矿窑", rerun["draft"]["text"])
+
+    def test_duplicate_send_tells_you_to_rerun(self):
+        """同一份内容想发第二遍：拒发可以，但必须明说下一步点哪里，不能只留一句报错。"""
+        task = self.executing("guided")
+        same = new_draft("planner", "review", "同一份报告，一字不改")
+        sent = self.relay._change(task, "sent", dict(same, fingerprint=send_fingerprint(same)),
+                                  state="reviewing")
+        again = dict(same, id=uid())
+        back = self.relay._change(sent, "draft", {}, state="draft", draft=again)
+        paused = self.relay.copy_ready(back)
+        self.assertEqual(paused["state"], "paused")
+        self.assertIn("重跑本轮", paused["reason"])
 
     def test_repairs_expose_backend_fixes_as_buttons(self):
         """以前得开脚本收拾的动作，现在要能从界面点出来。"""
